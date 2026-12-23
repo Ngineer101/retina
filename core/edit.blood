@@ -1,0 +1,99 @@
+/// The arithmetic behind direct manipulation: handles, resizing and snapping, plus colour text.
+namespace retina
+
+/// Keeps a text layer exactly as tall as its text, growing from its top edge even when turned.
+pub fn settle_text(mut l: retina.Layer, assets: retina.Assets) {
+    if !(l.kind is .Text) { return }
+    let .Some(f) = assets.face(l.font) else { return }
+    let h = retina.lay_out(assets.faces[f], l.text, l.size, l.w, l.leading, l.tracking, l.align).height
+    let d = (h - l.h) * 0.5
+    let (s, c) = std.f32.sin_cos(l.rot)
+    l.x -= d * s
+    l.y += d * c - d
+    l.h = h
+}
+
+/// The centre of a handle in the window. `hx`/`hy` of 0, 2 is the turning handle.
+pub fn handle_at(l: retina.Layer, cam: retina.Camera, hx: f32, hy: f32) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(l.rot)
+    let lx = hx * l.w * 0.5 * cam.scale
+    let ly = if hy > 1.0 { l.h * 0.5 * cam.scale + 26.0 } else { hy * l.h * 0.5 * cam.scale }
+    ((l.x + l.w * 0.5) * cam.scale + cam.ox + lx * c - ly * s, (l.y + l.h * 0.5) * cam.scale + cam.oy + lx * s + ly * c)
+}
+
+pub const HANDLES: [(f32, f32); 8] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, 0.0), (-1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
+
+/// Whether this layer shows the handle: text sets its own height, and small boxes drop the sides.
+pub fn has_handle(l: retina.Layer, cam: retina.Camera, i: u64) -> bool {
+    if i < 4 { return true }
+    if i < 6 { return l.h * cam.scale > 36.0 }
+    !(l.kind is .Text) && l.w * cam.scale > 36.0
+}
+
+/// Resizes from the grabbed side with the opposite side pinned, in the layer's own turned frame.
+pub fn resize(from: retina.Layer, hx: f32, hy: f32, px: f32, py: f32, free: bool) -> retina.Layer {
+    let (lx, ly) = from.to_local(px, py)
+    let w = if hx == 0.0 { from.w } else { std.f32.max(hx * lx + from.w * 0.5, 8.0) }
+    let h = if hy == 0.0 { from.h } else { std.f32.max(hy * ly + from.h * 0.5, 8.0) }
+    let l = from.clone()
+    if hx != 0.0 && hy != 0.0 && !free {
+        let k = std.f32.max(w / from.w, h / from.h)
+        w = from.w * k
+        h = from.h * k
+        if from.kind is .Text { l.size = from.size * k }
+    }
+    let (s, c) = std.f32.sin_cos(from.rot)
+    let mx = hx * (w - from.w) * 0.5
+    let my = hy * (h - from.h) * 0.5
+    l.x = from.x + from.w * 0.5 + mx * c - my * s - w * 0.5
+    l.y = from.y + from.h * 0.5 + mx * s + my * c - h * 0.5
+    l.w = w
+    l.h = h
+    l
+}
+
+/// Moves an edge or centre onto the nearest of `lines` within `reach`, and says which line it was.
+pub fn snap(at: f32, size: f32, lines: Vec<f32>, reach: f32) -> (f32, Option<f32>) {
+    let best = reach
+    let out = (at, Option<f32>.None)
+    for g in lines {
+        for k in [0.0f32, 0.5, 1.0] {
+            let off = g - (at + size * k)
+            if std.f32.abs(off) < best {
+                best = std.f32.abs(off)
+                out = (at + off, .Some(g))
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_hex(s: str) -> Option<u32> {
+    let t = if s.starts_with("#") { s[1..] } else { s[0..] }
+    if t.len() != 6 { return .None }
+    let v: u32 = 0
+    for i in 0..6u64 {
+        let ch = t.byte(i)
+        let d = if ch >= '0' && ch <= '9' { ch - '0' } else if ch >= 'a' && ch <= 'f' { ch - 'a' + 10 } else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+pub fn hex(c: u32) -> str {
+    let digits = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('#')
+    for s in [20u32, 16, 12, 8, 4, 0] { out.push_byte(digits[((c >> s) & 15).to_u64()]) }
+    out.to_str() ?? ""
+}
+
+/// Keys are plain tokens. Anything else could change the meaning of the line that carries it.
+pub fn key_ok(k: str) -> bool {
+    if k.len() < 8 || k.len() > 512 { return false }
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}

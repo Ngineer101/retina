@@ -123,12 +123,19 @@ pub struct Painter {
     dir: str = ""
     vw: f32 = 0.0
     vh: f32 = 0.0
+    dpr: f32 = 1.0
+    /// When the view last panned or zoomed.
+    moved_ns: u64 = 0
     pictures: u64 = 0
     /// The last drawing was at reduced resolution to keep up with the hand.
     rough: bool = false
     /// How long a full-resolution drawing takes, in nanoseconds.
     cost: u64 = 0
     px: Vec<u8> = []
+    part: Vec<u8> = []
+    /// What `px` shows, and at what scale.
+    bounds: retina.Clip = retina.Clip { x0: 0, y0: 0, x1: 0, y1: 0 }
+    scale: f32 = 0.0
 }
 
 /// Redraws what changed. `true` when more work is waiting for the next frame.
@@ -141,11 +148,14 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
         if a.editing() && a.fitted { a.fit() }
         w.invalidate()
     }
-    let moving = !(a.grab is .None)
+    // Known only once a frame has been shown, and different on another display.
+    let dpr = std.f32.max(sh.pixel_size().w.to_f32() / a.vw, 1.0)
+    let now = std.sys.Clock.now()
+    if !(p.cam == a.cam) { p.moved_ns = now }
+    let moving = !(a.grab is .None) || now - p.moved_ns < 120000000
     if a.editing() {
-        let same = p.dir == a.repo.dir && p.cam == a.cam && p.vw == a.vw && p.vh == a.vh && p.pictures == a.assets.pictures.len() && p.doc == a.doc
+        let same = p.dir == a.repo.dir && p.dpr == dpr && p.cam == a.cam && p.vw == a.vw && p.vh == a.vh && p.pictures == a.assets.pictures.len() && p.doc == a.doc
         if !same || (p.rough && !moving) {
-            let dpr = std.f32.max(sh.pixel_size().w.to_f32() / a.vw, 1.0)
             // Past one frame's budget, draw smaller while the hand is moving and sharpen on release.
             let rough = moving && p.cost > 14000000
             let q = if rough { dpr * 0.5 } else { dpr }
@@ -157,8 +167,20 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
             let y1 = std.f32.ceil(std.f32.min(a.doc.h * k, (a.vh - a.cam.oy) * q))
             if x1 > x0 && y1 > y0 {
                 let began = std.sys.Clock.now()
-                retina.render(a.doc, a.assets, retina.Camera { scale: k, ox: 0.0, oy: 0.0 }, retina.Clip { x0: x0.to_i64(), y0: y0.to_i64(), x1: x1.to_i64(), y1: y1.to_i64() }, mut p.px)
-                if !rough { p.cost = std.sys.Clock.now() - began }
+                let cam = retina.Camera { scale: k, ox: 0.0, oy: 0.0 }
+                let bounds = retina.Clip { x0: x0.to_i64(), y0: y0.to_i64(), x1: x1.to_i64(), y1: y1.to_i64() }
+                // Under an unmoved camera, only what changed is drawn again.
+                let same_view = p.dir == a.repo.dir && p.scale == k && p.bounds == bounds && p.pictures == a.assets.pictures.len()
+                let dirty: Option<retina.Clip> = if same_view { retina.changed(p.doc, a.doc, cam) } else { .None }
+                match dirty {
+                    .Some(part) => retina.render_part(a.doc, a.assets, cam, bounds, part, mut p.part, mut p.px)
+                    .None => retina.render(a.doc, a.assets, cam, bounds, mut p.px)
+                }
+                p.bounds = bounds
+                p.scale = k
+                let took = std.sys.Clock.now() - began
+                // Judged at full size; a sharp frame costs about four rough ones.
+                p.cost = if rough { took * 4 } else { took }
                 a.shot = sh.replace_image(a.shot, p.px, (x1 - x0).to_u64(), (y1 - y0).to_u64())
                 a.shot_x = x0 / k
                 a.shot_y = y0 / k
@@ -169,6 +191,7 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
             p.doc = a.doc.clone()
             p.dir = a.repo.dir.clone()
             p.cam = a.cam
+            p.dpr = dpr
             p.vw = a.vw
             p.vh = a.vh
             p.pictures = a.assets.pictures.len()

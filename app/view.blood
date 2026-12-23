@@ -147,7 +147,7 @@ priv fn home(a: retina.App, mut v: ui.View<retina.Msg>) {
                         v.col_ix(i, ui.Box { style: s, w: fixed(196.0), h: .Hug, gap: 4.0 }) { mut v =>
                             v.on_click(.OpenDesign(a.recents[i].dir.clone()))
                             v.describe(0, "Open ${a.recents[i].title}")
-                            v.col("frame", ui.Box { w: .Fill, h: fixed(180.0), align: .Center, justify: .Center }) { mut v => thumb(a, mut v, a.recents[i].head, 180.0, 180.0) }
+                            v.col("frame", ui.Box { w: .Fill, h: fixed(180.0), align: .Center, justify: .End }) { mut v => thumb(a, mut v, a.recents[i].head, 180.0, 180.0) }
                             let n = type_of(mut v, 13.0, true, INK)
                             v.text("name", a.recents[i].title, n)
                             let q = type_of(mut v, 11.5, false, SOFT)

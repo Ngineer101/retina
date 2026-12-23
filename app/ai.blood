@@ -34,16 +34,6 @@ pub fn load_key() -> str needs { std.sys.Env, ui.desktop.CredentialHost } {
     try { std.text.from_utf8(ui.desktop.CredentialHost.get(SERVICE, ACCOUNT)?)? } catch { _ => "" }
 }
 
-/// Keys are plain tokens. Anything else could change the meaning of the line that carries it.
-pub fn key_ok(k: str) -> bool {
-    if k.len() < 8 || k.len() > 512 { return false }
-    for i in 0..k.len() {
-        let c = k.byte(i)
-        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' { return false }
-    }
-    true
-}
-
 pub fn App.save_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.desktop.CredentialHost } {
     let k = a.key_text.trim()
     if !key_ok(k) { a.say("That doesn't look like an API key.", mut c); return }

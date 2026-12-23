@@ -443,11 +443,11 @@ priv fn sample(img: image.Image, opaque: bool, u: f32, v: f32) -> (f32, f32, f32
 
 /// Draws the part of `doc` inside `bounds`, clear outside the artboard. `out` is resized to fit.
 pub fn render(doc: retina.Doc, assets: retina.Assets, cam: retina.Camera, bounds: retina.Clip, mut out: Vec<u8>) needs { std.tasks.Tasks } {
-    out.clear()
-    if bounds.is_empty() { return }
+    if bounds.is_empty() { out.clear(); return }
     let w = (bounds.x1 - bounds.x0).to_u64()
     let h = (bounds.y1 - bounds.y0).to_u64()
-    for _i in 0..w * h * 4 { out.push(0) }
+    // Every byte is written below, so a frame of the same size is reused as it is.
+    if out.len() != w * h * 4 { out = Vec.filled<u8>(w * h * 4, 0) }
     let layers: Vec<Ready> = []
     for l in doc.layers {
         if ready(l, assets, cam, bounds) is .Some(r) { layers.push(move r) }
@@ -463,6 +463,33 @@ pub fn render(doc: retina.Doc, assets: retina.Assets, cam: retina.Camera, bounds
     std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), w * 4 * tall, { i: u64, mut part: [u8] =>
         band(layers, assets, bg, page, cam.ox + hw, cam.oy + hh, bounds, bounds.y0 + (i * tall).to_i64(), mut part)
     })
+}
+
+/// The pixels that can differ between two states of a document under one camera. `.None` means all of
+/// them: the page itself changed, or layers came or went.
+pub fn changed(old: retina.Doc, new: retina.Doc, cam: retina.Camera) -> Option<retina.Clip> {
+    if old.w != new.w || old.h != new.h || !(old.bg == new.bg) || old.layers.len() != new.layers.len() { return .None }
+    let out = retina.Clip { x0: 0, y0: 0, x1: 0, y1: 0 }
+    for i in 0..new.layers.len() {
+        if old.layers[i] == new.layers[i] { continue }
+        out = out.join(retina.layer_clip(old.layers[i], cam)).join(retina.layer_clip(new.layers[i], cam))
+    }
+    .Some(out)
+}
+
+/// Redraws only `part` of `frame`, which already shows `bounds`. `scratch` keeps its memory between calls.
+pub fn render_part(doc: retina.Doc, assets: retina.Assets, cam: retina.Camera, bounds: retina.Clip, part: retina.Clip, mut scratch: Vec<u8>, mut frame: Vec<u8>)
+    needs { std.tasks.Tasks } {
+    let c = part.meet(bounds)
+    if c.is_empty() { return }
+    retina.render(doc, assets, cam, c, mut scratch)
+    let row = (c.x1 - c.x0).to_u64() * 4
+    let wide = (bounds.x1 - bounds.x0).to_u64() * 4
+    let left = (c.x0 - bounds.x0).to_u64() * 4
+    for y in 0..(c.y1 - c.y0).to_u64() {
+        let to = (y + (c.y0 - bounds.y0).to_u64()) * wide + left
+        std.buf.copy_from_slice(mut frame.items, to, scratch.view_of(), y * row, row)
+    }
 }
 
 /// The whole artboard at `scale`, for exports and thumbnails.

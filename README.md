@@ -1,1 +1,69 @@
-# retina
+# Retina
+
+A fast, minimal desktop app for composing images: photos, type and shapes on an artboard. It works fully offline, and it keeps every version of everything you make.
+
+![Retina, with a design, its layers and its history](docs/screenshot.png)
+
+Built in [Blood](https://github.com/anomalyco/blood) for Apple Silicon Macs on macOS 15 or later.
+
+## Build it
+
+You need Blood 0.0.19 and the Xcode command line tools.
+
+```sh
+./scripts/build-mac.sh
+open dist/Retina.app
+```
+
+To open images from the terminal, pass their paths: `dist/Retina.app/Contents/MacOS/Retina photo.jpg`.
+
+## Use it
+
+| Do this | Like this |
+| --- | --- |
+| Add an image, text, rectangle, ellipse | `I`, `T`, `R`, `O` |
+| Edit text | Double-click it, or press Return |
+| Move a photo inside its frame | Double-click the photo, then drag |
+| Keep proportions, or free them | Hold Shift while resizing |
+| Turn in 15° steps | Hold Shift while turning |
+| Nudge by 1 or 10 | Arrow keys, with Shift for 10 |
+| Zoom, fit | Cmd-scroll, Cmd-0 |
+| Pan | Scroll, or hold Space and drag |
+| Raise, lower | Cmd-], Cmd-[ |
+| Duplicate, paste, export | Cmd-D, Cmd-V, Cmd-E |
+| Undo, redo | Cmd-Z, Shift-Cmd-Z |
+| History, layers | `H`, `L` |
+
+## Versions
+
+Every finished edit is saved as a version. There is no Save button to forget.
+
+- **History** shows each version as a picture. Click one to go back to it, and name the ones that matter.
+- **Editing an old version starts a fork.** The original line stays exactly as it was, and you can switch between them.
+- **Undoing and then editing loses nothing.** The undone edits stay available under "Show undone edits".
+
+Designs live in `~/Library/Application Support/Retina`, one folder each. Images and versions are stored once under the BLAKE3 hash of their contents, so a hundred versions of a design hold one copy of its photo. Set `RETINA_HOME` to keep them elsewhere.
+
+## AI (optional)
+
+Retina makes no network requests unless you add your own API key and press Create or Change. The selected image and your words then go to that provider, and the result arrives as a new version. The key is kept in the macOS Keychain.
+
+It speaks the OpenAI Images API. To use another model or a compatible server:
+
+| Variable | Default |
+| --- | --- |
+| `RETINA_AI_MODEL` | `gpt-image-1` |
+| `RETINA_AI_URL` | `https://api.openai.com/v1` |
+| `RETINA_AI_KEY` | the key in the Keychain |
+
+## Develop
+
+```sh
+blood check          # types, ownership and failures
+blood test core      # documents, text, rendering, history
+```
+
+- `core/` is the engine: the document, type layout, the renderer and version history. It has no UI.
+- `app/` is the window: `state.blood` holds every action, `view.blood` draws, `main.blood` runs the loop.
+
+The bundled fonts are under the SIL Open Font License; the licences are beside them in `assets/fonts`.

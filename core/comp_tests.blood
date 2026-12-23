@@ -136,3 +136,35 @@ test "reorder and hit testing agree on what is on top" {
     assert d.hit(50.0, 50.0, 0.0) == .Some(a)
     assert d.hit(150.0, 50.0, 0.0) is .None
 }
+
+test "redrawing only what changed gives the same page as drawing all of it" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let a = retina.Assets { faces: [retina.Face.parse("Poppins SemiBold", std.sys.Fs.read("assets/fonts/Poppins-SemiBold.ttf")?)?], pictures: [] }
+        let d = retina.Doc.new(160.0, 120.0)
+        let _ = d.add(retina.Layer { id: 0, kind: .Ellipse, name: "e", x: 20.0, y: 20.0, w: 60.0, h: 40.0, rot: 0.4, shadow: 0.8, fill: retina.Fill { a: 0xff0000 } })
+        let _ = d.add(retina.Layer { id: 0, kind: .Text, name: "t", x: 10.0, y: 60.0, w: 140.0, h: 30.0, text: "Vary", size: 28.0 })
+        let cam = retina.Camera { scale: 1.3, ox: 0.0, oy: 0.0 }
+        let bounds = retina.Clip { x0: 0, y0: 0, x1: 208, y1: 156 }
+        let frame: Vec<u8> = []
+        let scratch: Vec<u8> = []
+        retina.render(d, a, cam, bounds, mut frame)
+        // A drag, a turn, a new colour and a text edit, each on top of the last.
+        for step in 0..12u64 {
+            let old = d.clone()
+            let s = step.to_f32()
+            match step % 4 {
+                0 => { d.layers[0].x += 7.0 }
+                1 => { d.layers[0].rot = s * 0.3 }
+                2 => { d.layers[1].text = "Vary $step" }
+                _ => { d.layers[1].y -= 5.0 }
+            }
+            let .Some(part) = retina.changed(old, d, cam) else { assert false; return }
+            retina.render_part(d, a, cam, bounds, part, mut scratch, mut frame)
+        }
+        let whole: Vec<u8> = []
+        retina.render(d, a, cam, bounds, mut whole)
+        let bad: u64 = 0
+        for i in 0..whole.len() { if apart(whole[i], frame[i]) { bad += 1 } }
+        assert bad == 0
+    }
+}

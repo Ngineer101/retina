@@ -1,0 +1,43 @@
+namespace retina
+
+priv fn close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "resizing pins the opposite corner, whatever the angle" {
+    let cam = retina.Camera { scale: 1.0, ox: 0.0, oy: 0.0 }
+    for rot in [0.0f32, 0.7, 2.4] {
+        let l = retina.Layer { id: 1, kind: .Rect, name: "r", x: 40.0, y: 30.0, w: 100.0, h: 60.0, rot }
+        let (px, py) = retina.handle_at(l, cam, 0.0 - 1.0, 0.0 - 1.0)
+        let (gx, gy) = retina.handle_at(l, cam, 1.0, 1.0)
+        let n = retina.resize(l, 1.0, 1.0, gx + 25.0, gy + 13.0, true)
+        let (qx, qy) = retina.handle_at(n, cam, 0.0 - 1.0, 0.0 - 1.0)
+        assert close(px, qx) && close(py, qy)
+        let (hx, hy) = retina.handle_at(n, cam, 1.0, 1.0)
+        assert close(hx, gx + 25.0) && close(hy, gy + 13.0)
+    }
+}
+
+test "a corner drag keeps proportions and scales type with its box" {
+    let l = retina.Layer { id: 1, kind: .Text, name: "t", x: 0.0, y: 0.0, w: 100.0, h: 50.0, size: 20.0 }
+    let n = retina.resize(l, 1.0, 1.0, 200.0, 60.0, false)
+    assert close(n.w, 200.0) && close(n.h, 100.0) && close(n.size, 40.0)
+}
+
+test "a key that could inject another header is refused" {
+    assert retina.key_ok("sk-abc_DEF.123")
+    assert !retina.key_ok("sk-abc\"\nurl = \"https://example.com")
+    assert !retina.key_ok("short")
+}
+
+test "hex colors round trip and reject anything else" {
+    assert retina.parse_hex("#0A6CFF") == .Some(0x0a6cffu32)
+    assert retina.hex(0x0a6cff) == "#0A6CFF"
+    assert retina.parse_hex("#12345") is .None && retina.parse_hex("#12345g") is .None
+}
+
+test "snapping takes the nearest line and leaves distant ones alone" {
+    let lines: Vec<f32> = [0.0, 50.0, 100.0]
+    let (x, g) = retina.snap(28.0, 40.0, lines, 5.0)
+    assert close(x, 30.0) && g == .Some(50.0f32)
+    let (y, none) = retina.snap(17.0, 40.0, lines, 5.0)
+    assert close(y, 17.0) && none is .None
+}
