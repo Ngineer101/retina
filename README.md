@@ -46,16 +46,16 @@ Designs live in `~/Library/Application Support/Retina`, one folder each. Images 
 
 ## AI (optional)
 
-Retina makes no network requests unless you add your own API key and press Create or Change. The key is kept in the macOS Keychain. It takes a [Gemini key](https://aistudio.google.com/apikey) or an OpenAI key and tells them apart by how they start. Image models are paid, and each picture made is billed by the provider.
+Retina makes no network requests unless you add your own API key and send a request. The key is kept in the macOS Keychain. It takes a [Gemini key](https://aistudio.google.com/apikey) or an OpenAI key and tells them apart by how they start. Image models are paid, and each picture made is billed by the provider.
 
-Click the sparkle button, then:
+Click the sparkle button (or press `A`) to open the AI panel. It helps you get a key the first time, then says which image it will change. You can:
 
 - **Create an image** with nothing selected.
 - **Change a photo or a cut-out** by selecting it and saying what should change. Cut-outs stay transparent and in place.
 - **Remove the background** with real transparency (Gemini).
 - **Split a photo into layers** (Gemini). You get a filled-in background and each subject as its own layer, exactly where it was. To choose the parts, name them: `Split into layers: cup, spoon`.
 
-The selected image and your words go to the provider, and the result arrives as a new version.
+The selected image and your words go to the provider. While it works, the panel shows each step and the time taken, and the part of the page being changed is lit up. You can keep editing, close the panel, or cancel. The result arrives as a new version, with **Before** and **After** to compare. If something goes wrong, the panel says why and keeps your words so you can try again.
 
 | Variable | Gemini key | OpenAI key |
 | --- | --- | --- |

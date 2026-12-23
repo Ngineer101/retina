@@ -201,7 +201,18 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
             p.pictures = a.assets.pictures.len()
             w.invalidate()
         }
-        if moving || !a.history { return false }
+        if moving { return false }
+        // Before and after, for the AI panel.
+        if a.ai && a.outcome is .Some(o) && o.ok() && o.design == a.repo.dir {
+            for h in [o.before.clone(), o.after.clone()] {
+                if !a.has_thumb(h) {
+                    make_thumb(mut a, mut sh, a.repo.dir.clone(), h)
+                    w.invalidate()
+                    return true
+                }
+            }
+        }
+        if !a.history { return false }
         let (from, to) = a.film_range()
         for i in from..to {
             if !a.has_thumb(a.line[i]) {

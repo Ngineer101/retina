@@ -15,7 +15,7 @@ pub enum Grab {
 }
 
 @derive(Copy, Eq)
-pub enum Panel { None, Export, Ai, Sizes }
+pub enum Panel { None, Export, Sizes }
 
 /// A number the inspector can scrub.
 @derive(Copy, Eq)
@@ -69,8 +69,18 @@ pub enum Msg {
     KeyText(str)
     SaveKey
     ForgetKey
+    ToggleAi
+    ShowAi
+    GetKey
     AskAi
-    PollAi
+    StartAi(u64)
+    PollAi(u64)
+    LandAi(u64)
+    CancelAi
+    Sweep(str)
+    RetryAi
+    DismissAi
+    Compare(str)
     ClearToast(u64)
 }
 
@@ -80,11 +90,47 @@ pub struct Recent { pub dir: str, pub title: str, pub head: str, pub touched_ms:
 pub struct Thumb { pub version: str, pub image: ui.ImageId, pub w: f32, pub h: f32 }
 
 /// A picture being changed by the AI provider: where its files are and what it will change.
-pub struct Job { pub dir: str, pub design: str, pub layer: u64, pub prompt: str, pub gemini: bool = false, pub split: bool = false
+pub struct Job {
+    pub id: u64
+    pub design: str
+    pub prompt: str
+    pub who: str
+    /// The layer being changed and its name, or 0 when making a new image.
+    pub layer: u64 = 0
+    pub name: str = ""
+    pub dir: str = ""
+    pub stage: retina.Stage = .Preparing
+    /// How much of the request has been sent, 0 to 1.
+    pub sent: f32 = 0.0
+    pub began_ms: u64 = 0
+    pub now_ms: u64 = 0
+    pub gemini: bool = false
+    pub split: bool = false
     /// The answer should be a cut-out. When the picture sent was one already, `pic` is its size and
     /// `canvas` the size of the clear canvas it was centred on.
-    pub clear: bool = false, pub pic: (f32, f32), pub canvas: (f32, f32)
+    pub clear: bool = false
+    pub pic: (f32, f32)
+    pub canvas: (f32, f32)
 }
+
+pub fn Job.secs(j: retina.Job) -> u64 { if j.now_ms > j.began_ms { (j.now_ms - j.began_ms) / 1000 } else { 0 } }
+
+/// How the last AI request ended, kept in the panel until the next one.
+pub struct Outcome {
+    pub design: str
+    pub prompt: str
+    pub layer: u64
+    pub who: str
+    pub secs: u64
+    /// What went wrong; empty when nothing did.
+    pub why: str
+    pub stopped: bool
+    /// The versions on either side of the change.
+    pub before: str
+    pub after: str
+}
+
+pub fn Outcome.ok(o: retina.Outcome) -> bool { o.why.is_empty() && !o.stopped }
 
 pub struct App {
     pub root: str
@@ -123,7 +169,15 @@ pub struct App {
     /// `RETINA_AI_URL` names a server other than the usual ones.
     pub own_server: bool = false
     pub key: str = ""
+    /// Why the key typed can't be used.
+    pub key_note: str = ""
+    /// The AI panel is open, in place of the adjustments.
+    pub ai: bool = false
     pub job: Option<retina.Job> = .None
+    pub job_id: u64 = 0
+    pub outcome: Option<retina.Outcome> = .None
+    /// How long the last finished request took.
+    pub last_secs: u64 = 0
     /// The versions on the shown fork, newest first; refreshed on every change to the history.
     pub line: Vec<str> = []
     pub actions: Vec<str> = []
@@ -274,12 +328,29 @@ pub fn App.fit(mut a: retina.App) {
     // Room for the bars above and below, and the history strip when it is open.
     let top: f32 = 68.0
     let bottom: f32 = if a.history { 216.0 } else { 88.0 }
-    let side: f32 = 288.0
-    let w = std.f32.max(a.vw - side * 2.0, a.vw * 0.35)
+    let left: f32 = if !a.ai { 288.0 } else if a.layers { 254.0 } else { 40.0 }
+    let right: f32 = if a.ai { retina.AI_W + 70.0 } else { 288.0 }
+    let w = std.f32.max(a.vw - left - right, a.vw * 0.35)
     let h = std.f32.max(a.vh - top - bottom, 80.0)
     let s = std.f32.min(w / a.doc.w, h / a.doc.h)
-    a.cam = retina.Camera { scale: s, ox: (a.vw - a.doc.w * s) * 0.5, oy: top + (h - a.doc.h * s) * 0.5 }
+    a.cam = retina.Camera { scale: s, ox: left + (a.vw - left - right - a.doc.w * s) * 0.5, oy: top + (h - a.doc.h * s) * 0.5 }
     a.fitted = true
+}
+
+/// Makes room again after a panel opens or closes, unless they chose the view themselves.
+pub fn App.refit(mut a: retina.App) { if a.editing() && a.fitted { a.fit() } }
+
+/// Goes to a version on the line being shown.
+pub fn App.show_version(mut a: retina.App, version: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if !a.on_line(version) { return }
+    finish_text(mut a, mut c)
+    try { a.repo.visit(a.repo.refs.on, version)? } catch { _ => a.say("Couldn't read or save this design's history. Check the disk.", mut c) }
+    show_head(mut a, mut c)
+}
+
+pub fn App.on_line(a: retina.App, version: str) -> bool {
+    for h in a.line { if h == version { return true } }
+    false
 }
 
 pub fn App.zoom_at(mut a: retina.App, x: f32, y: f32, factor: f32) {
@@ -610,12 +681,15 @@ priv fn set_fill(mut a: retina.App, f: retina.Fill, mut c: ui.Cmds<retina.Msg>) 
 /// The node that takes canvas input, for focus.
 pub fn stage_id() -> ui.Id { ui.key("root").child("stage") }
 
+/// The field to type in when the AI panel opens.
+priv fn prompt_id(a: retina.App) -> ui.Id { ui.key("root").child("ai-at").child("ai").child("body").child(if a.key.is_empty() { "key" } else { "prompt" }) }
+
 pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>) -> ui.Cmds<retina.Msg>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, ui.desktop.Host, ui.desktop.CredentialHost } {
     // Buttons hand the keyboard back to the canvas, so typing and shortcuts carry on.
     let hand_back = match m {
         .Undo | .Redo | .Delete | .Duplicate | .Reorder(_) | .AddRect | .AddEllipse | .AddImage | .ToggleHidden(_) | .Paint(_) | .PaintSecond(_)
-        | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi | .SaveKey | .ForgetKey => true
+        | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi | .CancelAi | .RetryAi | .DismissAi | .Compare(_) => true
         .Scrub { knob: _, value: _, done } => done
         _ => false
     }
@@ -679,7 +753,8 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             if a.caret is .Some(_) { finish_text(mut a, mut c) }
             else if !(a.panel is .None) { a.panel = .None }
             else if a.reframing { a.reframing = false }
-            else { a.sel = 0 }
+            else if a.sel != 0 { a.sel = 0 }
+            else if a.ai { a.ai = false; a.refit() }
         }
         .ZoomFit => a.fit()
         .ZoomIn => a.zoom_at(a.vw * 0.5, a.vh * 0.5, 1.25)
@@ -798,7 +873,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             let most = if a.line.len() > a.film_fits() { a.line.len() - a.film_fits() } else { 0 }
             a.film = std.num.clamp(a.film.to_i64() + n.to_i64(), 0, most.to_i64()).to_u64()
         }
-        .ToggleLayers => { a.layers = !a.layers }
+        .ToggleLayers => { a.layers = !a.layers; a.refit() }
         .Visit { fork, version } => {
             finish_text(mut a, mut c)
             try { a.repo.visit(fork, version)? } catch { _ => a.say("Couldn't read or save this design's history. Check the disk.", mut c) }
@@ -846,12 +921,28 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
                 a.open_editor(mut c)
             } catch { _ => a.say("That design is damaged and can't be opened.", mut c) }
         }
-        .Prompt(t) => { a.prompt = t }
-        .KeyText(t) => { a.key_text = t }
-        .SaveKey => a.save_key(mut c)
-        .ForgetKey => a.forget_key(mut c)
+        .Prompt(t) => { a.prompt = t; c.focus(prompt_id(a)) }
+        .KeyText(t) => { a.key_text = t; a.key_note = "" }
+        .SaveKey => { a.save_key(mut c); c.focus(prompt_id(a)) }
+        .ForgetKey => { a.forget_key(mut c); c.focus(prompt_id(a)) }
         .AskAi => a.ask_ai(mut c)
-        .PollAi => a.poll_ai(mut c)
+        .StartAi(id) => a.start_ai(id, mut c)
+        .PollAi(id) => a.poll_ai(id, mut c)
+        .LandAi(id) => a.land_ai(id, mut c)
+        .CancelAi => a.cancel_ai(mut c)
+        .Sweep(dir) => { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+        .RetryAi => a.retry_ai(mut c)
+        .DismissAi => { a.outcome = .None }
+        .Compare(version) => a.show_version(version, mut c)
+        .ToggleAi => { a.ai = !a.ai; a.refit(); hand_back = !a.ai; if a.ai { c.focus(prompt_id(a)) } }
+        .ShowAi => {
+            // From anywhere, back to the design the AI is working on.
+            let dir = match (a.job, a.outcome) { (.Some(j), _) => j.design.clone(), (_, .Some(o)) => o.design.clone(), _ => "" }
+            if !dir.is_empty() && dir != a.repo.dir { c.send(.OpenDesign(dir)) }
+            a.ai = true
+            a.refit()
+        }
+        .GetKey => { try { ui.desktop.open_url("https://aistudio.google.com/apikey")? } catch { _ => { a.key_note = "Couldn't open your browser. Go to aistudio.google.com/apikey." } } }
         .ClearToast(id) => { if id == a.toast_id { a.toast = "" } }
     }
     if hand_back && a.editing() { c.focus(stage_id()) }
@@ -908,7 +999,7 @@ priv fn stage_key(mut a: retina.App, key: ui.KeyIn, mods: ui.Mods, repeat: bool,
             if mods.cmd || mods.ctrl || repeat { return }
             match ch {
                 't' => c.send(.AddText), 'r' => c.send(.AddRect), 'o' => c.send(.AddEllipse)
-                'i' => c.send(.AddImage), 'h' => c.send(.ToggleHistory), 'l' => c.send(.ToggleLayers)
+                'i' => c.send(.AddImage), 'h' => c.send(.ToggleHistory), 'l' => c.send(.ToggleLayers), 'a' => c.send(.ToggleAi)
                 _ => {}
             }
             return

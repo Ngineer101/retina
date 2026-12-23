@@ -1,0 +1,30 @@
+namespace retina
+
+const HEAD: str = "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n                                 Dload  Upload   Total   Spent    Left  Speed\n"
+
+test "the meter says how much has been sent" {
+    assert retina.sent_share("") is .None
+    assert retina.sent_share(HEAD) is .None
+    let part = "$HEAD\r  0 2929k    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\r 42 2929k    0     0   42 1230k      0  1462k  0:00:02  0:00:01  0:00:01 1462k"
+    assert retina.sent_share(part) == .Some(0.42)
+    assert retina.stage_of(part, false) == .Sending
+    let all = "$part\r100 2929k    0     0  100 2929k      0  1462k  0:00:02  0:00:02 --:--:-- 1462k"
+    assert retina.stage_of(all, false) == .Waiting
+    assert retina.stage_of(all, true) == .Receiving
+}
+
+test "an error line after the meter is not a number" {
+    assert retina.sent_share("$HEAD\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\ncurl: (7) Failed to connect to host port 443 after 2 ms: Couldn't connect") == .Some(0.0)
+}
+
+test "stages run in order" {
+    assert retina.Stage.Preparing.rank() < retina.Stage.Sending.rank()
+    assert retina.Stage.Waiting.rank() < retina.Stage.Receiving.rank()
+}
+
+test "trouble names the provider and time reads as a clock" {
+    assert retina.curl_trouble("7\n", "Gemini") == "Couldn't reach Gemini. Check your internet connection."
+    assert retina.curl_trouble("99", "OpenAI") == "The request to OpenAI failed."
+    assert retina.curl_trouble("28", "the server") == "The server took too long to answer."
+    assert retina.clock(5) == "0:05" && retina.clock(72) == "1:12"
+}

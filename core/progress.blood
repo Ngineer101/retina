@@ -1,0 +1,60 @@
+/// What an AI request is doing right now, read from the files `curl` leaves as it runs.
+namespace retina
+
+/// In the order they happen.
+@derive(Copy, Eq)
+pub enum Stage { Preparing, Sending, Waiting, Receiving, Placing }
+
+pub fn Stage.rank(s: retina.Stage) -> u64 {
+    match s { .Preparing => 0, .Sending => 1, .Waiting => 2, .Receiving => 3, .Placing => 4 }
+}
+
+/// How much of the request has been sent, 0 to 1, from the last line of curl's progress meter.
+pub fn sent_share(meter: str) -> Option<f32> {
+    let last: Option<f32> = .None
+    for line in meter.replace("\r", "\n").split("\n") {
+        // % total, total, % received, received, % sent, sent, ...
+        let cells: Vec<str> = []
+        for c in line.split(" ") { if !c.is_empty() { cells.push(c.clone()) } }
+        if cells.len() < 8 { continue }
+        let sent: Option<u64> = whole_number(cells[4])
+        if whole_number(cells[0]) is .None { continue }
+        if sent is .Some(n) { last = .Some(std.f32.min(n.to_f32() / 100.0, 1.0)) }
+    }
+    last
+}
+
+pub fn whole_number(s: str) -> Option<u64> {
+    let n: u64 = 0
+    if s.is_empty() || s.len() > 9 { return .None }
+    for b in std.bytes.of_str(s) {
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    .Some(n)
+}
+
+pub fn stage_of(meter: str, received: bool) -> retina.Stage {
+    if received { return .Receiving }
+    match sent_share(meter) { .Some(s) => if s >= 1.0 { .Waiting } else { .Sending }, .None => .Sending }
+}
+
+/// Why curl gave up, from its exit code, in words that say what to do next.
+pub fn curl_trouble(code: str, who: str) -> str {
+    match code.trim() {
+        "6" | "7" => "Couldn't reach $who. Check your internet connection."
+        "28" => "${start_case(who)} took too long to answer."
+        "35" | "60" => "Couldn't make a secure connection to $who. A VPN or firewall may be in the way."
+        "52" | "55" | "56" => "The connection to $who dropped before the image arrived."
+        _ => "The request to $who failed."
+    }
+}
+
+/// The name as it begins a sentence.
+pub fn start_case(name: str) -> str { if name.starts_with("the ") { "The ${name[4..]}" } else { name.clone() } }
+
+/// Seconds as minutes and seconds.
+pub fn clock(secs: u64) -> str {
+    let s = secs % 60
+    "${secs / 60}:${if s < 10 { "0" } else { "" }}$s"
+}

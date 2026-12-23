@@ -1,0 +1,264 @@
+/// The AI panel: what will change, what is happening right now, and how the last request ended.
+namespace retina
+
+pub const AI_W: f32 = 290.0
+const GOOD: u32 = 0x4cc38a
+const BAD: u32 = 0xff7a70
+
+pub fn ai_panel(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let below: f32 = if a.history { 152.0 } else { 14.0 }
+    v.col("ai-at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 70.0, right: 14.0, bottom: below } }) { mut v =>
+        let s = card(mut v, 14.0, 18.0)
+        v.col("ai", ui.Box { style: s, w: fixed(AI_W + 28.0), h: .Fill, gap: 12.0 }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon(mut v, "spark", .Spark, 18.0, ink(BLUE))
+                let t = type_of(mut v, 14.0, true, INK)
+                v.text("title", "AI", t)
+                v.space()
+                tool(mut v, "close", "Close AI", .Close, 26.0, false, true, .ToggleAi)
+            }
+            v.scroll("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                if a.key.is_empty() { setup(a, mut v) } else {
+                    if a.job is .Some(j) { working(a, j, mut v) } else {
+                        if a.outcome is .Some(o) && o.design == a.repo.dir { ended(a, o, mut v) }
+                        compose(a, mut v)
+                    }
+                }
+            }
+        }
+        solid(mut v)
+    }
+}
+
+priv fn words(mut v: ui.View<retina.Msg>, key: str, text: str, pt: f32, strong: bool, rgb: u32) {
+    let s = type_of(mut v, pt, strong, rgb)
+    v.text_box(key, text, .Fill, .Hug, s)
+}
+
+priv fn input(mut v: ui.View<retina.Msg>, blank: bool) -> ui.StyleId {
+    v.style(ui.Style { pad: ui.Insets.xy(12.0, 10.0), radius: 10.0, corners: .Squircle, bg: .Some(wash(0.07)), border: .Some(wash(0.12)), border_w: 1.0, color: .Some(ink(if blank { SOFT } else { INK })), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+}
+
+/// The one main action, as wide as the panel.
+priv fn main_button(mut v: ui.View<retina.Msg>, key: str, label: str, live: bool, move msg: retina.Msg) {
+    let s = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 11.0), radius: 10.0, corners: .Squircle, bg: .Some(if live { ink(INK) } else { wash(0.07) }), hover_bg: .Some(if live { ink(0xffffff) } else { wash(0.07) })
+        color: .Some(ink(if live { ON_INK } else { SOFT })), font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+    })
+    v.button_box(key, label, .Fill, fixed(38.0), s, msg)
+}
+
+/// Asks for a key, once.
+priv fn setup(a: retina.App, mut v: ui.View<retina.Msg>) {
+    words(mut v, "what", "Change photos by describing what you want, remove backgrounds, or split a photo into layers.", 13.0, false, INK)
+    heading(mut v, "one", "1. Get a key")
+    words(mut v, "one-note", "Free to create. Google bills your account for each picture made.", 12.0, false, SOFT)
+    choice(mut v, "get", "Get a Gemini key", false, .Fill, .GetKey)
+    heading(mut v, "two", "2. Paste it here")
+    let f = input(mut v, a.key_text.is_empty())
+    v.field("key", "Gemini or OpenAI key", a.key_text, ui.FieldSpec { h: fixed(38.0), style: f }) { move t => .KeyText(t) }
+    v.on_key(.Enter, ui.Mods {}, .SaveKey)
+    if !a.key_note.is_empty() { words(mut v, "wrong", a.key_note, 12.0, false, BAD) }
+    main_button(mut v, "save", "Save key", !a.key_text.is_empty(), .SaveKey)
+    words(mut v, "private", "The key stays in your Keychain. Without one, Retina never goes online.", 12.0, false, SOFT)
+}
+
+/// What will change, the words, and shortcuts for common changes.
+priv fn compose(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let who = a.who()
+    let gemini = a.provider() == .Gemini
+    let target = a.ai_target()
+    let box = v.style(ui.Style { pad: ui.Insets.xy(12.0, 10.0), radius: 10.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(BLUE, 0.07)) })
+    v.row("target", ui.Box { style: box, w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        icon(mut v, "kind", if target is .Some(_) { .Image } else { .Plus }, 17.0, ink(BLUE))
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            match target {
+                .Some(i) => {
+                    words(mut v, "name", "Changing ${a.doc.layers[i].name}", 13.0, true, INK)
+                    words(mut v, "note", "Click another image to change that one.", 11.5, false, SOFT)
+                }
+                .None => {
+                    words(mut v, "name", "Making a new image", 13.0, true, INK)
+                    words(mut v, "note", "To change a photo instead, click it.", 11.5, false, SOFT)
+                }
+            }
+        }
+    }
+    let blank = a.prompt.trim().is_empty()
+    let f = input(mut v, a.prompt.is_empty())
+    v.field("prompt", if target is .Some(_) { "What should change?" } else { "Describe the image" }, a.prompt, ui.FieldSpec { h: fixed(38.0), style: f }) { move t => .Prompt(t) }
+    v.on_key(.Enter, ui.Mods {}, .AskAi)
+    // The field shows one line, so longer words are repeated in full.
+    if a.prompt.len() > 38 { words(mut v, "all", a.prompt, 12.0, false, SOFT) }
+    let splitting = gemini && target is .Some(_) && retina.split_parts(a.prompt) is .Some(_)
+    main_button(mut v, "go", if splitting { "Split into layers" } else if target is .Some(_) { "Change image" } else { "Create image" }, !blank, .AskAi)
+    words(mut v, "bill", if splitting { "To choose the parts, name them: “Split into layers: cup, spoon”. Each layer is billed." } else if target is .Some(_) { "Sends this image and your words to $who. Each picture is billed." } else { "Sends your words to $who. Each picture is billed." }, 11.5, false, SOFT)
+    if target is .Some(_) {
+        heading(mut v, "ideas", "Start from")
+        v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            if gemini && a.whole_photo() { idea(a, mut v, "split", "Split into layers", .Layers, "Split into layers") }
+            idea(a, mut v, "bg", "Remove background", .Image, retina.CUT_OUT)
+            idea(a, mut v, "tidy", "Remove clutter", .Trash, "Remove distracting objects and clutter. Keep everything else exactly as it is.")
+            idea(a, mut v, "light", "Golden hour light", .Spark, "Relight this photo as if taken at golden hour. Keep the composition exactly as it is.")
+        }
+    }
+    v.row("foot", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+        let link = v.style(ui.Style { bg: .Some(ink(PANEL)), color: .Some(ink(SOFT)), hover_color: .Some(ink(INK)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+        v.button_styled("forget", "Remove key", link, .ForgetKey)
+    }
+}
+
+priv fn idea(a: retina.App, mut v: ui.View<retina.Msg>, key: str, name: str, which: retina.Icon, prompt: str) {
+    let on = a.prompt == prompt
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(if on { ui.Color.from_rgb(BLUE, 0.1) } else { wash(0.045) }), hover_bg: .Some(if on { ui.Color.from_rgb(BLUE, 0.1) } else { wash(0.09) }) })
+    v.row(key, ui.Box { style: s, w: .Fill, h: fixed(34.0), align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(.Prompt(prompt.clone()))
+        v.describe(0, name)
+        icon(mut v, "i", which, 15.0, ink(if on { BLUE } else { SOFT }))
+        let t = type_of(mut v, 12.5, false, INK)
+        v.text("name", name, t)
+    }
+}
+
+/// Each step of the running request, true to what the transfer reports.
+priv fn working(a: retina.App, j: retina.Job, mut v: ui.View<retina.Msg>) {
+    v.row("now", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        words(mut v, "title", if j.layer == 0 { "Making a new image" } else if j.split { "Splitting ${j.name}" } else { "Changing ${j.name}" }, 14.0, true, INK)
+        let t = type_of(mut v, 14.0, true, BLUE)
+        v.text("clock", retina.clock(j.secs()), t)
+    }
+    words(mut v, "prompt", "“${j.prompt}”", 12.5, false, SOFT)
+    let box = v.style(ui.Style { pad: ui.Insets.all(12.0), radius: 12.0, corners: .Squircle, bg: .Some(wash(0.05)) })
+    v.col("steps", ui.Box { style: box, w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        let all: Vec<retina.Stage> = [.Preparing, .Sending, .Waiting, .Receiving, .Placing]
+        for s in all {
+            let at = s.rank()
+            let now = j.stage.rank()
+            v.row_ix(at, ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 10.0 }) { mut v =>
+                v.col("mark", ui.Box { w: fixed(16.0), h: fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+                    if at < now { icon(mut v, "done", .Check, 15.0, ink(GOOD)) }
+                    else if at == now { spinner(mut v, "busy", 15.0, ink(BLUE)) }
+                    else {
+                        let dot = v.style(ui.Style { corners: .Circle, radius: 3.0, bg: .Some(ui.Color.from_rgb(SOFT, 0.45)) })
+                        v.rect("later", ui.Box { style: dot, w: fixed(6.0), h: fixed(6.0) })
+                    }
+                }
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    words(mut v, "name", stage_name(j, s), 12.5, at == now, if at > now { SOFT } else { INK })
+                    if at == now && s is .Waiting {
+                        words(mut v, "note", if a.last_secs > 0 { "The longest step. Your last one took ${retina.clock(a.last_secs)} in all." } else if j.split { "The longest step. Splitting can take a few minutes." } else { "The longest step. It can take a minute or more." }, 11.5, false, SOFT)
+                    }
+                }
+            }
+        }
+    }
+    choice(mut v, "cancel", "Cancel", false, .Fill, .CancelAi)
+    words(mut v, "free", "You can keep editing. The result is saved as a new version, so nothing is lost.", 11.5, false, SOFT)
+}
+
+pub fn stage_name(j: retina.Job, s: retina.Stage) -> str {
+    match s {
+        .Preparing => if j.layer == 0 { "Preparing the request" } else { "Preparing your image" }
+        .Sending => if j.stage is .Sending && j.sent > 0.0 { "Sending to ${j.who}, ${(j.sent * 100.0).to_u64()}%" } else { "Sending to ${j.who}" }
+        .Waiting => if j.split { "${retina.start_case(j.who)} is separating the layers" } else { "${retina.start_case(j.who)} is making the picture" }
+        .Receiving => "Downloading the result"
+        .Placing => "Adding it to your page"
+    }
+}
+
+/// How the last request went, with the picture before and after.
+priv fn ended(a: retina.App, o: retina.Outcome, mut v: ui.View<retina.Msg>) {
+    let tone = if o.ok() { GOOD } else if o.stopped { SOFT } else { BAD }
+    let box = v.style(ui.Style { pad: ui.Insets.all(12.0), radius: 12.0, corners: .Squircle, bg: .Some(wash(0.05)), border: .Some(ui.Color.from_rgb(tone, 0.35)), border_w: 1.0 })
+    v.col("ended", ui.Box { style: box, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "mark", if o.ok() { .Check } else { .Close }, 15.0, ink(tone))
+            words(mut v, "title", if o.ok() { "Done in ${retina.clock(o.secs)}" } else if o.stopped { "Cancelled" } else { "That didn't work" }, 13.0, true, INK)
+            tool(mut v, "dismiss", "Dismiss", .Close, 22.0, false, true, .DismissAi)
+        }
+        if o.ok() {
+            v.row("pair", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                side(a, mut v, "before", "Before", o.before)
+                side(a, mut v, "after", "After", o.after)
+            }
+        } else {
+            words(mut v, "why", if o.stopped { "Your design is unchanged. ${retina.start_case(o.who)} may still bill work it had already started." } else { o.why }, 12.5, false, INK)
+        }
+        words(mut v, "prompt", "“${o.prompt}”", 11.5, false, SOFT)
+        choice(mut v, "again", "Try again", false, .Fill, .RetryAi)
+    }
+}
+
+/// One side of the comparison; a click shows it on the page.
+priv fn side(a: retina.App, mut v: ui.View<retina.Msg>, key: str, name: str, version: str) {
+    let on = a.repo.refs.head == version
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets.all(6.0), bg: .Some(if on { ui.Color.from_rgb(BLUE, 0.12) } else { wash(0.04) }), hover_bg: .Some(if on { ui.Color.from_rgb(BLUE, 0.12) } else { wash(0.09) }) })
+    v.col(key, ui.Box { style: s, w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(.Compare(version.clone()))
+        v.describe(0, "Show $name")
+        v.col("frame", ui.Box { w: .Fill, h: fixed(84.0), align: .Center, justify: .Center }) { mut v => thumb(a, mut v, version, 110.0, 80.0) }
+        let t = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center), color: .Some(ink(if on { BLUE } else { SOFT })) })
+        v.text("name", name, t)
+    }
+}
+
+/// The panel in one line, for when it is closed: what is happening, or that something went wrong.
+pub fn ai_pill(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let failed = false
+    if a.outcome is .Some(o) { failed = !o.ok() && !o.stopped }
+    if a.job is .None && !failed { return }
+    let s = card(mut v, 10.0, 14.0)
+    v.row("ai-pill", ui.Box { style: s, w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(.ShowAi)
+        v.describe(0, "Show AI progress")
+        if a.job is .Some(j) {
+            spinner(mut v, "busy", 15.0, ink(BLUE))
+            let t = type_of(mut v, 12.5, true, INK)
+            v.text("what", stage_name(j, j.stage), t)
+            let q = type_of(mut v, 12.5, true, BLUE)
+            v.text("clock", retina.clock(j.secs()), q)
+        } else {
+            icon(mut v, "bad", .Close, 14.0, ink(BAD))
+            let t = type_of(mut v, 12.5, true, INK)
+            v.text("what", "The AI request didn't work", t)
+        }
+        let link = type_of(mut v, 12.5, true, SOFT)
+        v.text("show", "Show", link)
+    }
+}
+
+/// Marks the part of the page being worked on: a light sweeping across it, and what is happening.
+pub fn ai_glow(a: retina.App, j: retina.Job, mut v: ui.View<retina.Msg>) {
+    let l = retina.Layer { id: 0, kind: .Image, name: "", x: 0.0, y: 0.0, w: a.doc.w, h: a.doc.h }
+    if a.doc.index_of(j.layer) is .Some(i) { l = a.doc.layers[i].clone() }
+    else if !a.doc.layers.is_empty() {
+        let side = std.f32.min(a.doc.w, a.doc.h) * 0.7
+        l.x = (a.doc.w - side) * 0.5
+        l.y = (a.doc.h - side) * 0.5
+        l.w = side
+        l.h = side
+    }
+    v.canvas("glow", ui.Size { w: v.vw, h: v.vh }) { mut c, _t =>
+        let p = spot(l, a.cam, 0.0 - l.w * 0.5, 0.0)
+        let q = spot(l, a.cam, l.w * 0.5, 0.0)
+        let tall = l.h * a.cam.scale
+        c.line(p, q, ui.canvas.StrokeStyle { width: tall, ink: ui.Color.from_rgb(0x0b1020, 0.35) })
+        c.line(p, q, ui.canvas.StrokeStyle { width: tall, ink: ui.Color.from_rgb(BLUE, 0.3), s0: 0.0, s1: 0.35, tail_feather_px: l.w * a.cam.scale * 0.35, drift: .Slide { period_ns: 2200000000 } })
+        outline(l, a.cam, mut c, ui.canvas.StrokeStyle { width: 2.0, ink: ink(BLUE), drift: .Breathe { period_ns: 1600000000, low: 0.35 } })
+    }
+    v.decorative()
+    let (cx, cy) = ((l.x + l.w * 0.5) * a.cam.scale + a.cam.ox, (l.y + l.h * 0.5) * a.cam.scale + a.cam.oy)
+    let wide: f32 = 320.0
+    v.col("glow-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.max(cx - wide * 0.5, 0.0), top: std.f32.max(cy - 18.0, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("centre", ui.Box { w: fixed(wide), h: .Hug, justify: .Center }) { mut v =>
+            let s = card(mut v, 10.0, 14.0)
+            v.row("chip", ui.Box { style: s, w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                spinner(mut v, "busy", 15.0, ink(BLUE))
+                let t = type_of(mut v, 12.5, true, INK)
+                v.text("what", stage_name(j, j.stage), t)
+                let q = type_of(mut v, 12.5, true, BLUE)
+                v.text("clock", retina.clock(j.secs()), q)
+            }
+        }
+    }
+}

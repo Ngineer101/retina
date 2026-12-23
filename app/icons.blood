@@ -2,7 +2,15 @@
 namespace retina
 
 @derive(Copy, Eq)
-pub enum Icon { Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight }
+pub enum Icon { Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight, Close, Check }
+
+/// Turns by itself for as long as it is shown.
+pub fn spinner(mut v: ui.View<retina.Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _t =>
+        c.arc(ui.canvas.Pt.new(size * 0.5, size * 0.5), size * 0.5 - 1.2, 0.0, 4.4, ui.canvas.StrokeStyle { width: 2.0, ink, caps: 1, drift: .Spin { rad_per_s: 5.5 } })
+    }
+    v.decorative()
+}
 
 pub fn icon(mut v: ui.View<retina.Msg>, key: str, which: retina.Icon, size: f32, ink: ui.Color) {
     v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
@@ -38,6 +46,8 @@ pub fn icon(mut v: ui.View<retina.Msg>, key: str, which: retina.Icon, size: f32,
             .Trash => { poly(mut c, k, [3.5, 5.5, 16.5, 5.5], st); poly(mut c, k, [7.5, 5.5, 7.5, 3.2, 12.5, 3.2, 12.5, 5.5], st); poly(mut c, k, [5.0, 5.5, 5.8, 17.0, 14.2, 17.0, 15.0, 5.5], st) }
             .Fork => { poly(mut c, k, [6.0, 3.5, 6.0, 16.5], st); c.quad_bezier(at(k, 6.0, 13.0), at(k, 14.0, 13.0), at(k, 14.0, 6.0), st); poly(mut c, k, [11.0, 8.5, 14.0, 5.5, 17.0, 8.5], st) }
             .Plus => { poly(mut c, k, [10.0, 4.0, 10.0, 16.0], st); poly(mut c, k, [4.0, 10.0, 16.0, 10.0], st) }
+            .Close => { poly(mut c, k, [5.0, 5.0, 15.0, 15.0], st); poly(mut c, k, [15.0, 5.0, 5.0, 15.0], st) }
+            .Check => poly(mut c, k, [4.0, 10.5, 8.5, 15.0, 16.0, 5.5], st)
             .AlignLeft => rows(mut c, k, 3.5, 3.5, st)
             .AlignCenter => rows(mut c, k, 3.5, 6.0, st)
             .AlignRight => rows(mut c, k, 3.5, 8.5, st)

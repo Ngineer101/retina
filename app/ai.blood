@@ -19,7 +19,8 @@ struct Trouble { message: str = "" }
 struct Answer { data: Vec<retina.Got> = [], error: Option<retina.Trouble> = .None }
 
 /// Reads its secret from the environment rather than its arguments, which other programs can see.
-/// `done` appears only once the answer is complete.
+/// `done` appears only once the answer is complete; until then `meter.txt` shows how far it is and
+/// `pid` is what to stop.
 const SCRIPT: str = "cd \"$1\" || exit 1
 head='Authorization: Bearer'
 if [ \"$4\" = gemini ]; then
@@ -30,8 +31,8 @@ elif [ -f in.png ]; then
 else
   set -- \"$2/images/generations\" -H 'Content-Type: application/json' --data-binary @ask.json
 fi
-(printf 'header = \"%s %s\"\\n' \"$$head\" \"$$RETINA_KEY\" | curl -sS --max-time 600 --proto '=https,http' -K - -o answer.json \"$@\" 2>error.txt
-echo $? >code.tmp; mv code.tmp done) >/dev/null 2>&1 </dev/null &"
+(printf 'header = \"%s %s\"\\n' \"$$head\" \"$$RETINA_KEY\" | curl -S --max-time 600 --proto '=https,http' -K - -o answer.json \"$@\" 2>meter.txt &
+echo $! >pid; wait $!; echo $? >code.tmp; mv code.tmp done) >/dev/null 2>&1 </dev/null &"
 
 pub const CUT_OUT: str = "Remove the background and leave it transparent. Keep the subject exactly as it is."
 
@@ -45,7 +46,8 @@ pub fn load_key() -> str needs { std.sys.Env, ui.desktop.CredentialHost } {
 
 pub fn App.save_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.desktop.CredentialHost } {
     let k = a.key_text.trim()
-    if !key_ok(k) { a.say("That doesn't look like an API key.", mut c); return }
+    if !key_ok(k) { a.key_note = "That doesn't look like an API key. Copy the whole key and try again."; return }
+    a.key_note = ""
     a.key = k
     a.key_text = ""
     try { ui.desktop.CredentialHost.set(SERVICE, ACCOUNT, std.bytes.of_str(a.key))? } catch {
@@ -55,6 +57,7 @@ pub fn App.save_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.de
 
 pub fn App.forget_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.desktop.CredentialHost } {
     a.key = ""
+    a.outcome = .None
     let kept = false
     try { ui.desktop.CredentialHost.delete(SERVICE, ACCOUNT)? } catch {
         // Nothing was stored, so there is nothing left to remove.
@@ -83,32 +86,90 @@ priv fn level_to_send(p: retina.Picture) -> u64 {
     n
 }
 
-pub fn App.ask_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+/// What to call the provider in the panel.
+pub fn App.who(a: retina.App) -> str {
+    if a.provider() == .Gemini { "Gemini" } else if a.own_server { "the server" } else { "OpenAI" }
+}
+
+/// Shows the request as begun; the work itself starts once that has been drawn.
+pub fn App.ask_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Clock } {
     if a.prompt.trim().is_empty() || a.key.is_empty() || a.job is .Some(_) { return }
+    a.job_id += 1
+    let now = std.sys.Clock.wall().ns.to_u64() / 1000000
+    let job = retina.Job { id: a.job_id, design: a.repo.dir.clone(), prompt: a.prompt.trim(), who: a.who(), began_ms: now, now_ms: now, pic: (0.0, 0.0), canvas: (0.0, 0.0) }
+    if a.ai_target() is .Some(i) {
+        job.layer = a.doc.layers[i].id
+        job.name = a.doc.layers[i].name.clone()
+        job.split = a.provider() == .Gemini && retina.split_parts(job.prompt) is .Some(_)
+    }
+    a.outcome = .None
+    a.job = .Some(job)
+    c.after(std.time.millis(40), .StartAi(a.job_id))
+}
+
+/// Ends the request with a result to show in the panel, and in a toast when the panel is closed.
+priv fn end_ai(mut a: retina.App, job: retina.Job, why: str, stopped: bool, before: str, after: str, mut c: ui.Cmds<retina.Msg>) {
+    a.job = .None
+    let secs = job.secs()
+    a.outcome = .Some(retina.Outcome { design: job.design.clone(), prompt: job.prompt.clone(), layer: job.layer, who: job.who.clone(), secs, why: why.clone(), stopped, before: before.clone(), after: after.clone() })
+    if a.outcome is .Some(o) && o.ok() {
+        a.last_secs = secs
+        if !a.ai { a.say("The AI image is ready.", mut c) }
+    } else if !stopped && a.repo.dir != job.design { a.say("The AI request didn't work. $why", mut c) }
+}
+
+priv fn fail_ai(mut a: retina.App, job: retina.Job, why: str, mut c: ui.Cmds<retina.Msg>) { end_ai(mut a, job, why, false, "", "", mut c) }
+
+/// Stops the transfer. The provider may already have done, and billed, the work.
+pub fn App.cancel_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(job) = a.job.clone() else { return }
+    if !job.dir.is_empty() {
+        let raw: str = std.sys.Fs.read_text("${job.dir}/pid") ?? ""
+        // It may have finished by itself a moment ago.
+        if retina.whole_number(raw.trim()) is .Some(p) { let _: Option<()> = try std.sys.Process.kill(p, 15) }
+        // Its last words are still being written.
+        c.after(std.time.millis(1000), .Sweep(job.dir.clone()))
+    }
+    end_ai(mut a, job, "", true, "", "", mut c)
+}
+
+/// Sends the same words again, starting from the picture as it was before.
+pub fn App.retry_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(o) = a.outcome.clone() else { return }
+    if o.design != a.repo.dir { return }
+    if o.ok() { a.show_version(o.before, mut c) }
+    a.prompt = o.prompt.clone()
+    a.sel = if a.doc.index_of(o.layer) is .Some(_) { o.layer } else { 0 }
+    a.ask_ai(mut c)
+}
+
+pub fn App.start_ai(mut a: retina.App, id: u64, mut c: ui.Cmds<retina.Msg>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let .Some(job) = a.job.clone() else { return }
+    if job.id != id { return }
+    if a.repo.dir != job.design { fail_ai(mut a, job, "The design was closed before the request was sent.", mut c); return }
+    let target: Option<u64> = if job.layer == 0 { .None } else { a.doc.index_of(job.layer) }
+    if job.layer != 0 && target is .None { fail_ai(mut a, job, "The image was deleted before the request was sent.", mut c); return }
     let dir = "${a.root}/.ai-${std.sys.Clock.wall().ns.to_u64() / 1000}"
     let gemini = a.provider() == .Gemini
     let base = std.sys.Env.var("RETINA_AI_URL") ?? (if gemini { "https://generativelanguage.googleapis.com/v1beta" } else { "https://api.openai.com/v1" })
     let model = std.sys.Env.var("RETINA_AI_MODEL") ?? (if gemini { "gemini-nano-banana-3" } else { "gpt-image-1" })
-    let layer: u64 = 0
-    let split = false
     let clear = false
     let (pic, canvas) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32))
     try {
         std.sys.Fs.make_dir_all(dir)?
         if gemini {
             let (page_ratio, _) = retina.gemini_ratio(a.doc.w, a.doc.h)
-            let ask = retina.GeminiAsk { prompt: a.prompt.trim(), ratio: page_ratio }
-            if a.ai_target() is .Some(i) {
-                layer = a.doc.layers[i].id
+            let ask = retina.GeminiAsk { prompt: job.prompt.clone(), ratio: page_ratio }
+            if target is .Some(i) {
                 if a.assets.picture(a.doc.layers[i].blob) is .Some(p) {
                     let n = level_to_send(a.assets.pictures[p])
                     ask.size = retina.gemini_size(std.num.max(a.assets.pictures[p].levels[0].w, a.assets.pictures[p].levels[0].h).to_u64())
                     ask.ratio = ""
                     let whole = a.assets.pictures[p].opaque
-                    if !whole && retina.split_parts(a.prompt) is .Some(_) { a.say("This is already cut out. Select a whole photo to split it.", mut c); std.sys.Fs.remove_tree(dir)?; return }
+                    if !whole && job.split { std.sys.Fs.remove_tree(dir)?; fail_ai(mut a, job, "This is already cut out. Select a whole photo to split it.", mut c); return }
                     // An edited cut-out stays a cut-out.
-                    clear = a.prompt.trim() == CUT_OUT || !whole
+                    clear = job.prompt == CUT_OUT || !whole
                     ask.clear = clear
                     // JPEG uploads several times faster, but has no transparency.
                     if whole {
@@ -124,26 +185,24 @@ pub fn App.ask_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>)
                         ask.photo = .Some(("image/png", std.enc.base64_str(image.png_encode(sheet)?, .Standard)))
                     }
                 }
-                if retina.split_parts(a.prompt) is .Some(parts) {
-                    split = true
+                if retina.split_parts(job.prompt) is .Some(parts) {
                     ask.prompt = retina.split_prompt(parts)
                 }
             }
             std.sys.write_text("$dir/ask.json", retina.gemini_ask(ask))?
         } else {
-          match a.ai_target() {
+          match target {
             .Some(i) => {
-                layer = a.doc.layers[i].id
                 if a.assets.picture(a.doc.layers[i].blob) is .Some(p) {
                     let n = level_to_send(a.assets.pictures[p])
                     std.sys.Fs.write("$dir/in.png", image.png_encode(a.assets.pictures[p].levels[n])?)?
                 }
-                std.sys.write_text("$dir/prompt.txt", a.prompt)?
+                std.sys.write_text("$dir/prompt.txt", job.prompt)?
             }
             .None => {
                 let r = a.doc.w / a.doc.h
                 let size = if r > 1.2 { "1536x1024" } else if r < 0.83 { "1024x1536" } else { "1024x1024" }
-                std.sys.write_text("$dir/ask.json", std.json.encode(Asked { model: model.clone(), prompt: a.prompt.clone(), size }))?
+                std.sys.write_text("$dir/ask.json", std.json.encode(Asked { model: model.clone(), prompt: job.prompt.clone(), size }))?
             }
           }
         }
@@ -155,24 +214,50 @@ pub fn App.ask_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>)
         }
         cmd.env = .Some(env)
         let _ = std.sys.Process.run(cmd)?
-        a.job = .Some(retina.Job { dir, design: a.repo.dir.clone(), layer, prompt: a.prompt.trim(), gemini, split, clear, pic, canvas })
-        a.panel = .None
-        c.after(std.time.millis(400), .PollAi)
-    } catch { _ => a.say("Couldn't start the request.", mut c) }
+        job.dir = dir.clone()
+        job.gemini = gemini
+        job.clear = clear
+        job.pic = pic
+        job.canvas = canvas
+        job.stage = .Sending
+        job.now_ms = std.sys.Clock.wall().ns.to_u64() / 1000000
+        a.job = .Some(job.clone())
+        c.after(std.time.millis(200), .PollAi(id))
+    } catch { _ => {
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+        fail_ai(mut a, job, "Couldn't prepare the request. Check that the disk isn't full.", mut c)
+    } }
 }
 
-pub fn App.poll_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+/// Keeps the clock and the steps in the panel true to what is happening.
+pub fn App.poll_ai(mut a: retina.App, id: u64, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(job) = a.job.clone() else { return }
-    if !(std.sys.Fs.exists("${job.dir}/done") ?? false) {
-        c.after(std.time.millis(400), .PollAi)
-        return
+    if job.id != id { return }
+    job.now_ms = std.sys.Clock.wall().ns.to_u64() / 1000000
+    if std.sys.Fs.exists("${job.dir}/done") ?? false {
+        job.stage = .Placing
+        c.after(std.time.millis(40), .LandAi(id))
+    } else {
+        let meter: str = std.sys.Fs.read_text("${job.dir}/meter.txt") ?? ""
+        let now = retina.stage_of(meter, std.sys.Fs.exists("${job.dir}/answer.json") ?? false)
+        job.sent = retina.sent_share(meter) ?? 0.0
+        // A step never goes back once it is shown as done.
+        if now.rank() > job.stage.rank() { job.stage = now }
+        c.after(std.time.millis(200), .PollAi(id))
     }
-    a.job = .None
+    a.job = .Some(job)
+}
+
+/// Puts the finished answer on the page.
+pub fn App.land_ai(mut a: retina.App, id: u64, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(job) = a.job.clone() else { return }
+    if job.id != id { return }
     let raw: str = std.sys.Fs.read_text("${job.dir}/answer.json") ?? ""
+    let code: str = std.sys.Fs.read_text("${job.dir}/done") ?? ""
     let _: Option<()> = try std.sys.Fs.remove_tree(job.dir)
-    if raw.is_empty() { a.say("Couldn't reach the AI provider. Your design is unchanged.", mut c); return }
+    if code.trim() != "0" || raw.is_empty() { fail_ai(mut a, job, retina.curl_trouble(code, job.who), mut c); return }
     match if job.gemini { retina.gemini_answer(raw) } else { openai_answer(raw) } {
-        .Err(why) => a.say(why, mut c)
+        .Err(why) => fail_ai(mut a, job, why, mut c)
         .Ok(made) => {
             // Kept after a failure, so the words can be fixed and sent again.
             if a.prompt.trim() == job.prompt { a.prompt = "" }
@@ -180,22 +265,29 @@ pub fn App.poll_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sy
                 let done = "AI: ${retina.short_name(job.prompt)}"
                 if a.repo.dir == job.design {
                     let pics: Vec<retina.Picture> = []
-                    if !apply(mut a.doc, job, made, mut pics)? { a.say(NOT_SPLIT, mut c); return }
+                    let before = a.repo.refs.head.clone()
+                    if !apply(mut a.doc, job, made, mut pics)? { fail_ai(mut a, job, NOT_SPLIT, mut c); return }
                     for p in move pics { if a.assets.picture(p.hash) is .None { a.assets.pictures.push(move p) } }
-                    if job.split { a.layers = true }
+                    if job.split && !a.layers { a.layers = true; a.refit() }
+                    if a.caret is .None {
+                        a.sel = if a.doc.index_of(job.layer) is .Some(_) { job.layer } else { a.doc.layers[a.doc.layers.len() - 1].id }
+                    }
                     a.commit(done, mut c)
                     retina.refresh_palette(mut a)
+                    end_ai(mut a, job, "", false, before, a.repo.refs.head.clone(), mut c)
                 } else {
                     // They moved on while it ran: add the result to the design that asked for it.
                     let repo = retina.Repo.open(job.design)?
                     let doc = repo.doc_at(repo.refs.head)?
                     let unused: Vec<retina.Picture> = []
-                    if !apply(mut doc, job, made, mut unused)? { a.say(NOT_SPLIT, mut c); return }
+                    let before = repo.refs.head.clone()
+                    if !apply(mut doc, job, made, mut unused)? { fail_ai(mut a, job, NOT_SPLIT, mut c); return }
                     let _ = repo.commit(doc, done)?
+                    end_ai(mut a, job, "", false, before, repo.refs.head.clone(), mut c)
                     if !a.editing() { a.load_recents() }
                     a.say("The AI image is ready in ${repo.refs.title}.", mut c)
                 }
-            } catch { _ => a.say("The AI provider's answer couldn't be used. Your design is unchanged.", mut c) }
+            } catch { _ => fail_ai(mut a, job, "The answer couldn't be used. Your design is unchanged.", mut c) }
         }
     }
 }
