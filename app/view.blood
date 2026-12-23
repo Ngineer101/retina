@@ -74,11 +74,8 @@ priv fn choice(mut v: ui.View<retina.Msg>, key: str, label: str, on: bool, w: ui
 
 pub fn draw(a: retina.App, mut v: ui.View<retina.Msg>) {
     v.key(.Escape, ui.Mods {}, .Escape)
-    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
-    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
     v.key(.Char { ch: 'd' }, ui.Mods { cmd: true }, .Duplicate)
     v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
-    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
     v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .Open(.Export))
     v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .ZoomFit)
     v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .ZoomIn)
@@ -231,6 +228,10 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
             _ => .Pass
         }
     }
+    // Bound to the canvas, not the window: a window shortcut would take these keys from text fields.
+    v.on_key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+    v.on_key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+    v.on_key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
     if a.layers { layer_list(a, mut v) }
     inspector(a, mut v)
     if a.history { film(a, mut v) }

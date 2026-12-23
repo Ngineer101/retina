@@ -104,6 +104,10 @@ priv fn route(mut sh: ui.Window, wait_ms: u64, mut ev: [ui.engine.HostEvent], mu
                     pump = move next_p
                 }
                 .On { msg } => {
+                    // Text pasted while typing on the canvas arrives like typing.
+                    if msg is .Paste && app.caret is .Some(_) {
+                        if sh.clipboard_read() is .Some(t) { msg = .Typed { text: t.replace("\r\n", "\n") } }
+                    }
                     let sink = ui.dispatch_prepare(mut w)
                     let done = retina.update(mut app, move msg, move sink)
                     ui.dispatch_commit(mut w, move done)

@@ -615,7 +615,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
     // Buttons hand the keyboard back to the canvas, so typing and shortcuts carry on.
     let hand_back = match m {
         .Undo | .Redo | .Delete | .Duplicate | .Reorder(_) | .AddRect | .AddEllipse | .AddImage | .ToggleHidden(_) | .Paint(_) | .PaintSecond(_)
-        | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi => true
+        | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi | .SaveKey | .ForgetKey => true
         .Scrub { knob: _, value: _, done } => done
         _ => false
     }
