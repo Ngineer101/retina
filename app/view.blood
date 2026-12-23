@@ -287,7 +287,7 @@ priv fn marks(a: retina.App, mut c: ui.canvas.Ctx) {
         return
     }
     outline(l, a.cam, mut c, blue)
-    if a.reframing {
+    if a.reframing && l.solid is .None {
         for k in [0.0 - 0.1666667f32, 0.1666667] {
             let thin = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0xffffff, 0.7) }
             c.line(spot(l, a.cam, k * l.w, 0.0 - l.h * 0.5), spot(l, a.cam, k * l.w, l.h * 0.5), thin)
@@ -393,6 +393,7 @@ priv fn tools(a: retina.App, mut v: ui.View<retina.Msg>) {
             tool(mut v, "text", "Add text", .Text, 40.0, false, true, .AddText)
             tool(mut v, "rect", "Add rectangle", .Rect, 40.0, false, true, .AddRect)
             tool(mut v, "ellipse", "Add ellipse", .Ellipse, 40.0, false, true, .AddEllipse)
+            tool(mut v, "solid", "Add 3D object", .Cube, 40.0, false, true, .AddSolid)
             let line = v.style(ui.Style { bg: .Some(ink(FAINT)) })
             v.rect("line", ui.Box { style: line, w: fixed(1.0), h: fixed(22.0) })
             tool(mut v, "ai", "AI", .Spark, 40.0, a.ai, true, .ToggleAi)
@@ -418,7 +419,7 @@ priv fn layer_list(a: retina.App, mut v: ui.View<retina.Msg>) {
                 v.row_ix(l.id, ui.Box { style: r, w: .Fill, h: fixed(34.0), align: .Center, gap: 9.0 }) { mut v =>
                     v.on_click(.Select(l.id))
                     v.describe(0, l.name)
-                    let which: retina.Icon = match l.kind { .Image => .Image, .Text => .Text, .Rect => .Rect, .Ellipse => .Ellipse }
+                    let which: retina.Icon = match l.kind { .Image => if l.solid is .Some(_) { .Cube } else { .Image }, .Text => .Text, .Rect => .Rect, .Ellipse => .Ellipse }
                     icon(mut v, "kind", which, 15.0, ink(if on { BLUE } else { SOFT }))
                     let t = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ink(if on { BLUE } else { INK })), opacity: if l.hidden { 0.4 } else { 1.0 } })
                     v.text_box("name", l.name, .Fill, fixed(17.0), t)
@@ -437,13 +438,13 @@ priv fn layer_list(a: retina.App, mut v: ui.View<retina.Msg>) {
 const PANEL_W: f32 = 232.0
 
 /// A labelled value that is dragged anywhere along its width; double-width targets, no tiny thumb.
-priv fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f32, hi: f32) {
+pub fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f32, hi: f32) {
     let val = retina.knob_value(l, k)
     let both = lo < 0.0
     let t = std.f32.clamp((val - lo) / (hi - lo), 0.0, 1.0)
     let shown = match k {
         .Size => "${val.to_i64()}"
-        .Angle => "${(val * 360.0).to_i64()}°"
+        .Angle | .Turn | .Tilt | .Light => "${std.f32.round(val * 360.0).to_i64()}°"
         .Leading | .Zoom => "${std.f32.round(val * 100.0).to_i64()}%"
         _ => "${std.f32.round(val * 100.0).to_i64()}"
     }
@@ -505,14 +506,14 @@ priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
                         tool(mut v, "trash", "Delete", .Trash, 26.0, false, true, .Delete)
                     }
                     match l.kind {
-                        .Image => image_controls(l, mut v)
+                        .Image => { if l.solid is .Some(s) { retina.solid_controls(a, l, s, mut v) } else { image_controls(l, mut v) } }
                         .Text => { text_controls(a, l, mut v); paint(a, mut v) }
                         _ => {
                             paint(a, mut v)
                             if l.kind is .Rect { scrub(mut v, l, .Radius, 0.0, 1.0) }
                         }
                     }
-                    if !(l.kind is .Text) { scrub(mut v, l, .Shadow, 0.0, 1.0) }
+                    if !(l.kind is .Text) && l.solid is .None { scrub(mut v, l, .Shadow, 0.0, 1.0) }
                     scrub(mut v, l, .Opacity, 0.0, 1.0)
                 }
             }
@@ -552,7 +553,8 @@ priv fn image_controls(l: retina.Layer, mut v: ui.View<retina.Msg>) {
     scrub(mut v, l, .Radius, 0.0, 1.0)
 }
 
-priv fn text_controls(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>) {
+/// The typefaces, each shown in itself.
+pub fn face_choices(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>) {
     let n: u64 = 0
     while n < a.assets.faces.len() {
         v.row_at("faces", n, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
@@ -568,6 +570,10 @@ priv fn text_controls(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>
         }
         n += 2
     }
+}
+
+priv fn text_controls(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>) {
+    face_choices(a, l, mut v)
     v.row("align", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         tool(mut v, "left", "Align left", .AlignLeft, 30.0, l.align == 0, true, .AlignText(0))
         tool(mut v, "centre", "Align centre", .AlignCenter, 30.0, l.align == 1, true, .AlignText(1))
@@ -600,6 +606,11 @@ priv fn paint(a: retina.App, mut v: ui.View<retina.Msg>) {
         }
         if a.current() is .Some(i) { scrub(mut v, a.doc.layers[i], .Angle, 0.0, 1.0) }
     }
+    swatches(a, now, mut v)
+}
+
+/// Colors to pick from, with `now` marked.
+pub fn swatches(a: retina.App, now: u32, mut v: ui.View<retina.Msg>) {
     if !a.palette.is_empty() {
         heading(mut v, "from-photo", "From your photo")
         v.row("photo", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>

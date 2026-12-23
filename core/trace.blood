@@ -1,0 +1,264 @@
+/// Lighting a 3D object: many rays of light per pixel, followed as they bounce, in passes that
+/// sharpen the picture a little each time.
+namespace retina
+
+/// Rays per pixel in one pass, and how many passes make a finished picture.
+pub const RAYS: u64 = 4
+pub const PASSES: u64 = 48
+
+/// A picture being worked out. `sum` holds light and coverage for every pixel, added up over passes.
+pub struct Tracer {
+    pub name: str
+    pub w: u64
+    pub h: u64
+    /// Whole passes finished, and rows of the next one.
+    pub passes: u64
+    pub row: u64
+    solid: retina.Solid
+    tint: retina.Vec3
+    bulk: retina.Bulk
+    frame: retina.Frame
+    sum: Vec<f32>
+}
+
+pub fn Tracer.none() -> retina.Tracer {
+    retina.Tracer { name: "", w: 0, h: 0, passes: 0, row: 0, solid: retina.Solid {}, tint: retina.vec3(0.0, 0.0, 0.0), bulk: retina.Bulk { hx: 1.0, hy: 1.0, hz: 1.0, edge: 0.0 }, frame: retina.Frame { w: 1.0, h: 1.0, cx: 0.0, cy: 0.0, eye: 4.0 }, sum: [] }
+}
+
+pub fn Tracer.done(t: retina.Tracer) -> bool { t.passes >= PASSES }
+
+pub fn Tracer.share(t: retina.Tracer) -> f32 {
+    if t.h == 0 { return 0.0 }
+    std.f32.min((t.passes.to_f32() + t.row.to_f32() / t.h.to_f32()) / PASSES.to_f32(), 1.0)
+}
+
+priv fn linear(v: u32) -> f32 {
+    let c = v.to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// Starts on a layer's picture with about `pixels` pixels. `relief` must fit the layer's words.
+pub fn Tracer.start(l: retina.Layer, relief: retina.Relief, pixels: f32) -> retina.Tracer {
+    let s = l.solid ?? retina.Solid {}
+    let bulk = retina.bulk(s, relief.hw, relief.hh)
+    let frame = retina.frame_of(s, bulk)
+    let k = std.f32.min(std.f32.sqrt(pixels / (frame.w * frame.h)), 2400.0 / std.f32.max(frame.w, frame.h))
+    let w = std.f32.max(std.f32.round(frame.w * k), 8.0).to_u64()
+    let h = std.f32.max(std.f32.round(frame.h * k), 8.0).to_u64()
+    let c = l.fill.a
+    // No real surface is perfectly black or white; keeping off the ends keeps the shading visible.
+    let tint = retina.vec3(linear((c >> 16) & 255), linear((c >> 8) & 255), linear(c & 255)).by(0.9).add(retina.vec3(0.012, 0.012, 0.012))
+    retina.Tracer { name: retina.solid_name(l), w, h, passes: 0, row: 0, solid: s, tint, bulk, frame, sum: Vec.filled<f32>(w * h * 4, 0.0) }
+}
+
+/// Traces the next `rows` rows. `true` when that finished a pass, so there is something new to show.
+pub fn Tracer.step(mut t: retina.Tracer, relief: retina.Relief, rows: u64) -> bool needs { std.tasks.Tasks } {
+    if t.done() || t.h == 0 { return false }
+    let from = t.row
+    let to = std.num.min(from + rows, t.h)
+    let shot = Shot {
+        form: t.solid.form, stuff: t.solid.stuff, bulk: t.bulk, pose: retina.Pose.of(t.solid.turn, t.solid.tilt), tint: t.tint
+        haze: t.solid.rough * t.solid.rough * 0.7, sl: std.f32.sin(t.solid.light), cl: std.f32.cos(t.solid.light)
+    }
+    let (w, h, first) = (t.w, t.h, t.passes * RAYS)
+    let (fw, fh, cx, cy, eye) = (t.frame.w, t.frame.h, t.frame.cx, t.frame.cy, t.frame.eye)
+    let some = std.buf.slice_mut<f32>(mut t.sum.items, from * w * 4, to * w * 4)
+    std.tasks.par_for_chunks_mut<f32>(mut some, w * 4, { i: u64, mut line: [f32] =>
+        let y = from + i
+        for x in 0..w {
+            for n in first..first + RAYS {
+                let dice = Dice.new(y * w + x, n)
+                let px = cx + ((x.to_f32() + dice.even(0)) / w.to_f32() - 0.5) * fw
+                let py = cy + (0.5 - (y.to_f32() + dice.even(1)) / h.to_f32()) * fh
+                let (c, a) = follow(shot, relief, retina.vec3(0.0, 0.0, eye), retina.vec3(px, py, 0.0 - eye).unit(), mut dice)
+                line[x * 4] += std.f32.min(c.x, 9.0)
+                line[x * 4 + 1] += std.f32.min(c.y, 9.0)
+                line[x * 4 + 2] += std.f32.min(c.z, 9.0)
+                line[x * 4 + 3] += a
+            }
+        }
+    })
+    t.row = to
+    if to < h { return false }
+    t.row = 0
+    t.passes += 1
+    true
+}
+
+/// The picture so far, clear around the object.
+pub fn Tracer.picture(t: retina.Tracer) -> image.Image needs { std.tasks.Tasks } {
+    let px = Vec.filled<u8>(t.w * t.h * 4, 0)
+    let n = std.f32.max((t.passes * RAYS).to_f32(), 1.0)
+    let w = t.w
+    let sum = t.sum.view_of()
+    std.tasks.par_for_chunks_mut<u8>(mut px.view_of_mut(), w * 4, { y: u64, mut line: [u8] =>
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let a = sum[i + 3]
+            if a <= 0.0 { continue }
+            line[x * 4] = film(sum[i] / a)
+            line[x * 4 + 1] = film(sum[i + 1] / a)
+            line[x * 4 + 2] = film(sum[i + 2] / a)
+            line[x * 4 + 3] = (std.f32.min(a / n, 1.0) * 255.0 + 0.5).to_u8()
+        }
+    })
+    image.Image { w: t.w.to_u32(), h: t.h.to_u32(), pixels: px }
+}
+
+/// Bright light rolls off to white the way film does; colours below that stay as chosen.
+priv fn film(x: f32) -> u8 {
+    let knee: f32 = 0.6
+    let y = if x <= knee { x } else { knee + (1.0 - knee) * (1.0 - std.f32.exp((knee - x) / (1.0 - knee) * 0.8)) }
+    let g = if y <= 0.0031308 { y * 12.92 } else { 1.055 * std.f32.pow(y, 0.4166667) - 0.055 }
+    (std.f32.clamp(g, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+/// Chance, repeatable for each pixel. The first choices of a ray are spread evenly over all of a
+/// pixel's rays, which clears the grain several times sooner than plain chance.
+@derive(Copy)
+priv struct Dice { state: u32, n: u32, seed: u32 }
+
+const SPREAD: [u32; 5] = [3785032106, 3335640776, 2939605022, 2590590015, 2283013049]
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(v: u32) -> u32 {
+    let s = v * 747796405 + 2891336453
+    let w = ((s >> ((s >> 28) + 4)) ^ s) * 277803737
+    (w >> 22) ^ w
+}
+
+@inline(always)
+priv fn share_of(v: u32) -> f32 { (v >> 8).to_f32() * 0.000000059604645 }
+
+@inline(always)
+@overflow(wrap)
+priv fn Dice.new(pixel: u64, n: u64) -> Dice {
+    let seed = mix((pixel & 0xffffffff).to_u32())
+    let k = (n & 0xffffffff).to_u32()
+    Dice { state: mix(seed ^ (k * 2654435769)), n: k, seed }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Dice.even(d: Dice, which: u64) -> f32 { share_of(d.n * SPREAD[which] + mix(d.seed + which.to_u32() * 1597334677)) }
+
+@inline(always)
+priv fn Dice.roll(mut d: Dice) -> f32 {
+    d.state = mix(d.state)
+    share_of(d.state)
+}
+
+@derive(Copy)
+priv struct Shot { form: retina.Form, stuff: retina.Stuff, bulk: retina.Bulk, pose: retina.Pose, tint: retina.Vec3, haze: f32, sl: f32, cl: f32 }
+
+@inline(always)
+priv fn soft(v: f32, half: f32, edge: f32) -> f32 { 1.0 - std.f32.smoothstep(half - edge, half + edge, std.f32.abs(v)) }
+
+/// A lamp with a soft-edged panel: how much of it shows in direction `d`.
+@inline(always)
+priv fn lamp(d: retina.Vec3, at: retina.Vec3, side: retina.Vec3, up: retina.Vec3, hw: f32, hh: f32) -> f32 {
+    let k = d.dot(at)
+    if k <= 0.05 { return 0.0 }
+    soft(d.dot(side) / k, hw, 0.12) * soft(d.dot(up) / k, hh, 0.12)
+}
+
+/// The studio: a big warm lamp up on the left, a cool strip on the right, one above and behind, and
+/// a room bright enough to keep shadows open.
+priv fn studio(s: Shot, v: retina.Vec3) -> retina.Vec3 {
+    let d = retina.vec3(v.x * s.cl - v.z * s.sl, v.y, v.x * s.sl + v.z * s.cl)
+    let t = d.y * 0.5 + 0.5
+    let room = 0.16 + 0.62 * t * t
+    let c = retina.vec3(room * 0.98, room, room * 1.05)
+    let key = lamp(d, retina.vec3(-0.5735, 0.6117, 0.5450), retina.vec3(0.6889, 0.0, 0.7249), retina.vec3(0.4434, 0.7912, -0.4214), 0.62, 0.46)
+    let rim = lamp(d, retina.vec3(0.9285, 0.1857, 0.3214), retina.vec3(0.3271, 0.0, -0.9450), retina.vec3(-0.1755, 0.9826, -0.0607), 0.2, 0.95)
+    let top = lamp(d, retina.vec3(0.1961, 0.7845, -0.5883), retina.vec3(0.9487, 0.0, 0.3162), retina.vec3(-0.2481, 0.6202, 0.7442), 0.9, 0.22)
+    c.add(retina.vec3(5.2, 4.9, 4.5).by(key)).add(retina.vec3(2.5, 2.9, 3.5).by(rim)).add(retina.vec3(2.6, 2.6, 2.7).by(top))
+}
+
+@inline(always)
+priv fn anywhere(a: f32, b: f32) -> retina.Vec3 {
+    let z = 1.0 - 2.0 * a
+    let r = std.f32.sqrt(std.f32.max(1.0 - z * z, 0.0))
+    let (s, c) = std.f32.sin_cos(6.2831855 * b)
+    retina.vec3(r * c, r * s, z)
+}
+
+@inline(always)
+priv fn bounce_off(d: retina.Vec3, n: retina.Vec3) -> retina.Vec3 { d.sub(n.by(2.0 * d.dot(n))) }
+
+/// How often to follow a faint reflection. Lamps are bright enough to show in one, and following it
+/// too rarely is what leaves grain; each is weighed down to match.
+@inline(always)
+priv fn often(strength: f32) -> f32 { 0.2 + 0.79 * strength }
+
+const LIFT: f32 = 0.0015
+const DEEPEST: u64 = 9
+
+/// Follows one ray. Returns the light it brings back, already weighed by the second value: how much
+/// of the page it hides.
+priv fn follow(s: Shot, relief: retina.Relief, eye: retina.Vec3, look: retina.Vec3, mut dice: Dice) -> (retina.Vec3, f32) {
+    let none = retina.vec3(0.0, 0.0, 0.0)
+    let white = retina.vec3(1.0, 1.0, 1.0)
+    // The object stays still in its own frame and the rays come to it.
+    let o = s.pose.back(eye)
+    let d = s.pose.back(look)
+    let left = white
+    // Only passed through glass so far, so the page shows behind.
+    let clear = s.stuff is .Glass
+    for depth in 0..DEEPEST {
+        let t = retina.meet(s.form, s.bulk, relief, o, d)
+        if t < 0.0 {
+            if depth == 0 { return (none, 0.0) }
+            let c = left.mul(studio(s, s.pose.out(d)))
+            if !clear { return (c, 1.0) }
+            // Clear glass: the page shows through, less so where a lamp does.
+            let a = std.f32.clamp(0.22 + 0.2 * std.f32.max(c.x, std.f32.max(c.y, c.z)), 0.0, 1.0)
+            return (c.by(a), a)
+        }
+        let p = o.add(d.by(t))
+        let n = retina.facing(s.form, s.bulk, relief, p)
+        let within = d.dot(n) > 0.0
+        if within { n = n.by(0.0 - 1.0) }
+        let c = std.f32.clamp(0.0 - d.dot(n), 0.0, 1.0)
+        let f = 1.0 - c
+        let edge = f * f * f * f * f
+        let (r1, r2) = if depth == 0 { (dice.even(2), dice.even(3)) } else { (dice.roll(), dice.roll()) }
+        let any = anywhere(r1, r2)
+        if s.stuff is .Metal {
+            d = bounce_off(d, n).add(any.by(s.haze)).unit()
+            left = left.mul(s.tint.add(white.sub(s.tint).by(edge)))
+        } else if s.stuff is .Glass {
+            let eta: f32 = if within { 1.45 } else { 0.6896552 }
+            let k = 1.0 - eta * eta * (1.0 - c * c)
+            let e = 1.0 - (if within { std.f32.sqrt(std.f32.max(k, 0.0)) } else { c })
+            let mirror = if k <= 0.0 { 1.0 } else { 0.034 + 0.966 * e * e * e * e * e }
+            let odds = if mirror >= 1.0 { 1.0 } else { often(mirror) }
+            if (if depth == 0 { dice.even(4) } else { dice.roll() }) < odds {
+                d = bounce_off(d, n).add(any.by(s.haze * 0.5)).unit()
+                left = left.by(mirror / odds)
+                if !within { clear = false }
+            } else {
+                d = d.by(eta).add(n.by(eta * c - std.f32.sqrt(std.f32.max(k, 0.0)))).add(any.by(s.haze * 0.5)).unit()
+                left = left.mul(white.by(0.35).add(s.tint.by(0.65))).by((1.0 - mirror) / (1.0 - odds))
+                o = p.sub(n.by(LIFT))
+                continue
+            }
+        } else {
+            // Gloss is a clear coat over the colour.
+            let coat = if s.stuff is .Gloss { 0.04 + 0.96 * edge * (1.0 - s.haze) } else { 0.0 }
+            let odds = if coat > 0.0 { often(coat) } else { 0.0 }
+            if (if depth == 0 { dice.even(4) } else { dice.roll() }) < odds {
+                d = bounce_off(d, n).add(any.by(s.haze)).unit()
+                left = left.by(coat / odds)
+            } else {
+                d = n.add(any.by(0.999)).unit()
+                left = left.mul(s.tint).by((1.0 - coat) / (1.0 - odds))
+            }
+        }
+        o = p.add(n.by(LIFT))
+        if d.dot(n) <= 0.0 { d = bounce_off(d, n) }
+        if std.f32.max(left.x, std.f32.max(left.y, left.z)) < 0.01 { return (none, 1.0) }
+    }
+    (none, 1.0)
+}

@@ -2,7 +2,7 @@
 namespace retina
 
 @derive(Copy, Eq)
-pub enum Icon { Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight, Close, Check }
+pub enum Icon { Cube, Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight, Close, Check }
 
 /// Turns by itself for as long as it is shown.
 pub fn spinner(mut v: ui.View<retina.Msg>, key: str, size: f32, ink: ui.Color) {
@@ -17,6 +17,7 @@ pub fn icon(mut v: ui.View<retina.Msg>, key: str, which: retina.Icon, size: f32,
         let k = size / 20.0
         let st = ui.canvas.StrokeStyle { width: 1.5 * std.f32.max(k, 0.8), ink, caps: 1 }
         match which {
+            .Cube => { poly(mut c, k, [10.0, 2.8, 16.5, 6.4, 16.5, 13.6, 10.0, 17.2, 3.5, 13.6, 3.5, 6.4, 10.0, 2.8], st); poly(mut c, k, [3.5, 6.4, 10.0, 10.0, 16.5, 6.4], st); poly(mut c, k, [10.0, 10.0, 10.0, 17.2], st) }
             .Image => {
                 poly(mut c, k, [3.0, 4.0, 17.0, 4.0, 17.0, 16.0, 3.0, 16.0, 3.0, 4.0], st)
                 poly(mut c, k, [3.0, 14.0, 7.5, 9.5, 11.0, 13.0, 13.0, 11.0, 17.0, 15.0], st)

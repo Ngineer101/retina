@@ -1,0 +1,461 @@
+/// 3D objects. A `Solid` is a small recipe kept on an image layer; its picture is worked out from the
+/// recipe by following rays of light, so the object can be changed for as long as the design exists.
+/// This file is the object: its outline, its size on the page and where a ray meets it.
+namespace retina
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Form { Text, Ball, Block }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Stuff { Gloss, Metal, Glass, Matte }
+
+/// Colour, words and typeface are the layer's own `fill.a`, `text` and `font`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Solid {
+    pub form: retina.Form = .Text
+    pub stuff: retina.Stuff = .Gloss
+    /// Radians: about the upright axis, then towards the viewer.
+    pub turn: f32 = -0.45
+    pub tilt: f32 = 0.18
+    /// `0..1`, as are the next two.
+    pub depth: f32 = 0.35
+    pub round: f32 = 0.35
+    pub rough: f32 = 0.1
+    /// Where the lights stand, in radians around the object.
+    pub light: f32 = 0.0
+    /// The width of the frame, in the object's units, when the layer was last sized. It keeps the
+    /// object the same size on the page when its frame changes shape.
+    pub wide: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+@inline(always)
+pub fn vec3(x: f32, y: f32, z: f32) -> retina.Vec3 { retina.Vec3 { x, y, z } }
+@inline(always)
+pub fn Vec3.add(a: retina.Vec3, b: retina.Vec3) -> retina.Vec3 { retina.vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+@inline(always)
+pub fn Vec3.sub(a: retina.Vec3, b: retina.Vec3) -> retina.Vec3 { retina.vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+@inline(always)
+pub fn Vec3.mul(a: retina.Vec3, b: retina.Vec3) -> retina.Vec3 { retina.vec3(a.x * b.x, a.y * b.y, a.z * b.z) }
+@inline(always)
+pub fn Vec3.by(a: retina.Vec3, k: f32) -> retina.Vec3 { retina.vec3(a.x * k, a.y * k, a.z * k) }
+@inline(always)
+pub fn Vec3.dot(a: retina.Vec3, b: retina.Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always)
+pub fn Vec3.unit(a: retina.Vec3) -> retina.Vec3 { a.by(1.0 / std.f32.sqrt(std.f32.max(a.dot(a), 0.000000000001))) }
+
+/// Turns an object into place and rays back into its own frame.
+@derive(Copy)
+pub struct Pose { sy: f32, cy: f32, sx: f32, cx: f32 }
+
+pub fn Pose.of(turn: f32, tilt: f32) -> retina.Pose {
+    let (sy, cy) = std.f32.sin_cos(turn)
+    let (sx, cx) = std.f32.sin_cos(tilt)
+    retina.Pose { sy, cy, sx, cx }
+}
+
+@inline(always)
+pub fn Pose.out(p: retina.Pose, v: retina.Vec3) -> retina.Vec3 {
+    let x = v.x * p.cy + v.z * p.sy
+    let z = v.z * p.cy - v.x * p.sy
+    retina.vec3(x, v.y * p.cx - z * p.sx, v.y * p.sx + z * p.cx)
+}
+
+@inline(always)
+pub fn Pose.back(p: retina.Pose, v: retina.Vec3) -> retina.Vec3 {
+    let y = v.y * p.cx + v.z * p.sx
+    let z = v.z * p.cx - v.y * p.sx
+    retina.vec3(v.x * p.cy - z * p.sy, y, v.x * p.sy + z * p.cy)
+}
+
+/// The words as straight strokes, centred, with y up; an em is one unit.
+struct Outline { lines: Vec<f32>, hw: f32, hh: f32 }
+
+const CURVE_STEPS: u64 = 20
+/// Longer text is cut here: past this the letters are too small to be worth lighting.
+pub const MOST_LETTERS: u64 = 48
+
+priv fn outline_of(face: retina.Face, text: str) -> Outline {
+    let shown = text.trim().replace("\n", " ")
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < shown.len() && count < MOST_LETTERS { at += std.text.decode_char(shown, at).len; count += 1 }
+    let lay = retina.lay_out(face, shown[0..at], 1.0, 100000.0, 1.0, 0.0, 0)
+    let k = 1.0 / face.upem
+    let lines: Vec<f32> = []
+    let (x0, y0, x1, y1) = (1000000.0f32, 1000000.0f32, 0.0 - 1000000.0f32, 0.0 - 1000000.0f32)
+    let segs: Vec<retina.Seg> = []
+    for g in lay.glyphs {
+        segs.clear()
+        face.outline(g.glyph, mut segs)
+        for s in segs {
+            let px = s.ax
+            let py = s.ay
+            let steps: u64 = if s.curve { CURVE_STEPS } else { 1 }
+            for i in 1..=steps {
+                let t = i.to_f32() / steps.to_f32()
+                let u = 1.0 - t
+                let qx = if s.curve { s.ax * u * u + s.cx * 2.0 * u * t + s.bx * t * t } else { s.bx }
+                let qy = if s.curve { s.ay * u * u + s.cy * 2.0 * u * t + s.by * t * t } else { s.by }
+                let (ax, ay, bx, by) = (g.x + px * k, py * k, g.x + qx * k, qy * k)
+                px = qx
+                py = qy
+                if ax == bx && ay == by { continue }
+                for n in [ax, ay, bx, by] { lines.push(n) }
+                x0 = std.f32.min(x0, std.f32.min(ax, bx))
+                x1 = std.f32.max(x1, std.f32.max(ax, bx))
+                y0 = std.f32.min(y0, std.f32.min(ay, by))
+                y1 = std.f32.max(y1, std.f32.max(ay, by))
+            }
+        }
+    }
+    if lines.is_empty() { return Outline { lines, hw: 0.4, hh: 0.4 } }
+    let mx = (x0 + x1) * 0.5
+    let my = (y0 + y1) * 0.5
+    let i: u64 = 0
+    while i < lines.len() {
+        lines[i] -= mx
+        lines[i + 1] -= my
+        i += 2
+    }
+    Outline { lines, hw: std.f32.max((x1 - x0) * 0.5, 0.05), hh: std.f32.max((y1 - y0) * 0.5, 0.05) }
+}
+
+const TILE: u64 = 16
+
+/// The words as a height map of distance to the nearest edge, negative inside. Building it is the
+/// slow part, so it is kept while only the light, the angle or the material changes.
+pub struct Relief {
+    /// What it was built from.
+    pub of: str
+    hw: f32
+    hh: f32
+    /// Cells across and down, the size of one, and the corner of the first.
+    nx: u64
+    ny: u64
+    cell: f32
+    ox: f32
+    oy: f32
+    /// Distance and its slope each way, for every cell.
+    map: Vec<f32>
+}
+
+pub fn Relief.none() -> retina.Relief { retina.Relief { of: "", hw: 0.4, hh: 0.4, nx: 0, ny: 0, cell: 1.0, ox: 0.0, oy: 0.0, map: [] } }
+
+priv fn relief_name(l: retina.Layer) -> str { "${l.font}|${l.text.trim()}" }
+
+/// Whether `r` still fits the layer's words.
+pub fn Relief.fits(r: retina.Relief, l: retina.Layer) -> bool { r.of == relief_name(l) }
+
+pub fn Relief.build(l: retina.Layer, assets: retina.Assets) -> retina.Relief needs { std.tasks.Tasks } {
+    let blank = retina.Relief.none()
+    blank.of = relief_name(l)
+    let .Some(f) = assets.face(l.font) else { return move blank }
+    let o = outline_of(assets.faces[f], l.text)
+    if o.lines.is_empty() { return move blank }
+    let cell = std.f32.max(o.hh * 2.0 / 180.0, std.f32.sqrt(o.hw * o.hh * 4.0 / 260000.0))
+    let nx = std.f32.ceil(o.hw * 2.0 / cell).to_u64() + 9
+    let ny = std.f32.ceil(o.hh * 2.0 / cell).to_u64() + 9
+    let ox = 0.0 - (nx - 1).to_f32() * cell * 0.5
+    let oy = 0.0 - (ny - 1).to_f32() * cell * 0.5
+    let dist = Vec.filled<f32>(nx * ny, 0.0)
+    let lines = o.lines.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut dist.view_of_mut(), nx * TILE, { band: u64, mut part: [f32] => measure(lines, nx, band * TILE, cell, ox, oy, mut part) })
+    let map = Vec.filled<f32>(nx * ny * 3, 0.0)
+    let d = dist.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut map.view_of_mut(), nx * 3, { y: u64, mut row: [f32] =>
+        let up = if y + 1 < ny { y + 1 } else { y }
+        let down = if y > 0 { y - 1 } else { y }
+        for x in 0..nx {
+            let right = if x + 1 < nx { x + 1 } else { x }
+            let left = if x > 0 { x - 1 } else { x }
+            row[x * 3] = d[y * nx + x]
+            row[x * 3 + 1] = (d[y * nx + right] - d[y * nx + left]) / ((right - left).to_f32() * cell)
+            row[x * 3 + 2] = (d[up * nx + x] - d[down * nx + x]) / ((up - down).to_f32() * cell)
+        }
+    })
+    retina.Relief { of: relief_name(l), hw: o.hw, hh: o.hh, nx, ny, cell, ox, oy, map }
+}
+
+/// Distance from a point to a stroke, squared.
+@inline(always)
+priv fn off_line(s: [f32], i: u64, x: f32, y: f32) -> f32 {
+    let dx = s[i + 2] - s[i]
+    let dy = s[i + 3] - s[i + 1]
+    let px = x - s[i]
+    let py = y - s[i + 1]
+    let t = std.f32.clamp((px * dx + py * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+    let ex = px - dx * t
+    let ey = py - dy * t
+    ex * ex + ey * ey
+}
+
+/// Fills a band of rows with signed distances. Each tile first drops the strokes that can't be nearest.
+priv fn measure(lines: [f32], nx: u64, from: u64, cell: f32, ox: f32, oy: f32, mut part: [f32]) {
+    let rows = part.len() / nx
+    let near: Vec<u64> = []
+    let far: Vec<f32> = Vec.filled<f32>(lines.len() / 4, 0.0)
+    let half = (TILE - 1).to_f32() * cell * 0.5
+    let tx: u64 = 0
+    while tx < nx {
+        let mx = ox + tx.to_f32() * cell + half
+        let my = oy + from.to_f32() * cell + half
+        let best = std.f32.INFINITY
+        for n in 0..far.len() {
+            far[n] = std.f32.sqrt(off_line(lines, n * 4, mx, my))
+            best = std.f32.min(best, far[n])
+        }
+        near.clear()
+        for n in 0..far.len() { if far[n] <= best + half * 2.9 { near.push(n * 4) } }
+        for y in 0..rows {
+            let py = oy + (from + y).to_f32() * cell
+            for x in tx..std.num.min(tx + TILE, nx) {
+                let px = ox + x.to_f32() * cell
+                let d = std.f32.INFINITY
+                for i in near { d = std.f32.min(d, off_line(lines, i, px, py)) }
+                part[y * nx + x] = std.f32.sqrt(d)
+            }
+        }
+        tx += TILE
+    }
+    // Inside is where the outline winds around the point.
+    let wind: Vec<i64> = Vec.filled<i64>(nx + 1, 0)
+    for y in 0..rows {
+        let py = oy + (from + y).to_f32() * cell
+        for x in 0..=nx { wind[x] = 0 }
+        let i: u64 = 0
+        while i < lines.len() {
+            let (ay, by) = (lines[i + 1], lines[i + 3])
+            if (ay <= py) != (by <= py) {
+                let x = lines[i] + (lines[i + 2] - lines[i]) * (py - ay) / (by - ay)
+                let first = std.f32.clamp(std.f32.ceil((x - ox) / cell), 0.0, nx.to_f32()).to_u64()
+                wind[first] += if by > ay { 1 } else { 0 - 1 }
+            }
+            i += 4
+        }
+        let sum: i64 = 0
+        for x in 0..nx {
+            sum += wind[x]
+            if sum != 0 { part[y * nx + x] = 0.0 - part[y * nx + x] }
+        }
+    }
+}
+
+/// Distance and slope at a point, blended between cells.
+@inline(always)
+priv fn Relief.at(r: retina.Relief, x: f32, y: f32) -> (f32, f32, f32) {
+    if r.nx < 2 { return (1.0, 1.0, 0.0) }
+    let u = std.f32.clamp((x - r.ox) / r.cell, 0.0, (r.nx - 1).to_f32() - 0.001)
+    let v = std.f32.clamp((y - r.oy) / r.cell, 0.0, (r.ny - 1).to_f32() - 0.001)
+    let ix = u.to_u32().to_u64()
+    let iy = v.to_u32().to_u64()
+    let fx = u - ix.to_f32()
+    let fy = v - iy.to_f32()
+    let m = r.map.view_of()
+    let a = (iy * r.nx + ix) * 3
+    let b = a + r.nx * 3
+    let wa = (1.0 - fx) * (1.0 - fy)
+    let wb = fx * (1.0 - fy)
+    let wc = (1.0 - fx) * fy
+    let wd = fx * fy
+    (
+        m[a] * wa + m[a + 3] * wb + m[b] * wc + m[b + 3] * wd,
+        m[a + 1] * wa + m[a + 4] * wb + m[b + 1] * wc + m[b + 4] * wd,
+        m[a + 2] * wa + m[a + 5] * wb + m[b + 2] * wc + m[b + 5] * wd
+    )
+}
+
+/// Half the object's size each way, in its own units.
+@derive(Copy)
+pub struct Bulk { pub hx: f32, pub hy: f32, pub hz: f32, pub edge: f32 }
+
+/// `hw` and `hh` are half the size of the words, when it is words.
+pub fn bulk(s: retina.Solid, hw: f32, hh: f32) -> retina.Bulk {
+    let round = std.f32.clamp(s.round, 0.0, 1.0)
+    let depth = std.f32.clamp(s.depth, 0.0, 1.0)
+    match s.form {
+        .Ball => retina.Bulk { hx: 1.0, hy: 1.0, hz: 1.0, edge: 1.0 }
+        .Block => {
+            let hz = 0.08 + 0.92 * depth
+            retina.Bulk { hx: 1.0, hy: 1.0, hz, edge: 0.012 + (hz - 0.012) * round }
+        }
+        .Text => {
+            let hz = 0.03 + 0.45 * depth
+            retina.Bulk { hx: hw, hy: hh, hz, edge: std.f32.min(0.006 + 0.13 * round, hz) }
+        }
+    }
+}
+
+const NEAR: f32 = 0.0004
+
+@inline(always)
+priv fn round_box(p: retina.Vec3, b: retina.Bulk) -> f32 {
+    let x = std.f32.abs(p.x) - b.hx + b.edge
+    let y = std.f32.abs(p.y) - b.hy + b.edge
+    let z = std.f32.abs(p.z) - b.hz + b.edge
+    let (ox, oy, oz) = (std.f32.max(x, 0.0), std.f32.max(y, 0.0), std.f32.max(z, 0.0))
+    std.f32.min(std.f32.max(x, std.f32.max(y, z)), 0.0) + std.f32.sqrt(ox * ox + oy * oy + oz * oz) - b.edge
+}
+
+@inline(always)
+priv fn raised(d: f32, z: f32, b: retina.Bulk) -> f32 {
+    let x = d + b.edge
+    let q = std.f32.abs(z) - b.hz + b.edge
+    let (ox, oz) = (std.f32.max(x, 0.0), std.f32.max(q, 0.0))
+    std.f32.min(std.f32.max(x, q), 0.0) + std.f32.sqrt(ox * ox + oz * oz) - b.edge
+}
+
+@inline(always)
+priv fn sign(v: f32) -> f32 { if v < 0.0 { 0.0 - 1.0 } else { 1.0 } }
+
+/// How far along the ray the surface is, from outside or from within. Negative when it is missed.
+pub fn meet(form: retina.Form, b: retina.Bulk, r: retina.Relief, o: retina.Vec3, d: retina.Vec3) -> f32 {
+    let miss: f32 = 0.0 - 1.0
+    if form is .Ball {
+        let m = 0.0 - o.dot(d)
+        let q = 1.0 - o.dot(o) + m * m
+        if q <= 0.0 { return miss }
+        let h = std.f32.sqrt(q)
+        let t = if m - h > NEAR { m - h } else { m + h }
+        return if t > NEAR { t } else { miss }
+    }
+    let t: f32 = 0.0
+    let end = std.f32.INFINITY
+    for (p, v, h) in [(o.x, d.x, b.hx), (o.y, d.y, b.hy), (o.z, d.z, b.hz)] {
+        let k = 1.0 / (if std.f32.abs(v) < 0.0000001 { 0.0000001 } else { v })
+        let far = std.f32.abs(k) * (h + 0.004)
+        let mid = 0.0 - p * k
+        t = std.f32.max(t, mid - far)
+        end = std.f32.min(end, mid + far)
+    }
+    if t >= end { return miss }
+    let gap: f32 = 1.0
+    for _i in 0..110u64 {
+        let p = o.add(d.by(t))
+        gap = if form is .Block { round_box(p, b) } else {
+            let (flat, _, _) = r.at(p.x, p.y)
+            raised(flat, p.z, b)
+        }
+        gap = std.f32.abs(gap)
+        if gap < NEAR { return t }
+        t += gap * 0.94
+        if t > end { return miss }
+    }
+    // Skimming an edge: near enough counts, anything else carries on past.
+    if gap < NEAR * 6.0 { t } else { miss }
+}
+
+/// Which way the surface faces at a point on it.
+pub fn facing(form: retina.Form, b: retina.Bulk, r: retina.Relief, p: retina.Vec3) -> retina.Vec3 {
+    if form is .Ball { return p.unit() }
+    if form is .Block {
+        let x = std.f32.abs(p.x) - b.hx + b.edge
+        let y = std.f32.abs(p.y) - b.hy + b.edge
+        let z = std.f32.abs(p.z) - b.hz + b.edge
+        let most = std.f32.max(x, std.f32.max(y, z))
+        if most <= 0.0 { return retina.vec3(if x == most { sign(p.x) } else { 0.0 }, if y == most { sign(p.y) } else { 0.0 }, if z == most { sign(p.z) } else { 0.0 }).unit() }
+        return retina.vec3(std.f32.max(x, 0.0) * sign(p.x), std.f32.max(y, 0.0) * sign(p.y), std.f32.max(z, 0.0) * sign(p.z)).unit()
+    }
+    let (flat, gx, gy) = r.at(p.x, p.y)
+    let x = std.f32.max(flat + b.edge, 0.0)
+    let z = std.f32.max(std.f32.abs(p.z) - b.hz + b.edge, 0.0)
+    if x <= 0.0 && z <= 0.0 { return retina.vec3(0.0, 0.0, sign(p.z)) }
+    let slope = retina.vec3(gx, gy, 0.0)
+    if slope.dot(slope) < 0.000001 { return retina.vec3(0.0, 0.0, sign(p.z)) }
+    // Where two bevels meet the slope is short, which rounds the ridge off instead of creasing it.
+    let long = std.f32.min(std.f32.sqrt(slope.dot(slope)), 1.0)
+    retina.vec3(gx * x, gy * x, sign(p.z) * std.f32.max(z, (1.0 - long) * x)).unit()
+}
+
+/// The camera: straight ahead, this many times the object's reach away.
+const AWAY: f32 = 4.2
+
+pub struct Frame { pub w: f32, pub h: f32, pub cx: f32, pub cy: f32, pub eye: f32 }
+
+/// The part of the picture plane through the object's middle that the turned object covers.
+pub fn frame_of(s: retina.Solid, b: retina.Bulk) -> retina.Frame {
+    let eye = AWAY * std.f32.sqrt(b.hx * b.hx + b.hy * b.hy + b.hz * b.hz)
+    if s.form is .Ball {
+        // The outline of a ball seen from nearby is a little wider than the ball.
+        let r = eye / std.f32.sqrt(eye * eye - 1.0) * 1.02
+        return retina.Frame { w: r * 2.0, h: r * 2.0, cx: 0.0, cy: 0.0, eye }
+    }
+    let pose = retina.Pose.of(s.turn, s.tilt)
+    let (x0, y0, x1, y1) = (1000000.0f32, 1000000.0f32, 0.0 - 1000000.0f32, 0.0 - 1000000.0f32)
+    for i in 0..8u64 {
+        let c = pose.out(retina.vec3(if (i & 1) != 0 { b.hx } else { 0.0 - b.hx }, if (i & 2) != 0 { b.hy } else { 0.0 - b.hy }, if (i & 4) != 0 { b.hz } else { 0.0 - b.hz }))
+        let k = eye / (eye - c.z)
+        x0 = std.f32.min(x0, c.x * k)
+        x1 = std.f32.max(x1, c.x * k)
+        y0 = std.f32.min(y0, c.y * k)
+        y1 = std.f32.max(y1, c.y * k)
+    }
+    let room = 0.02 * std.f32.max(x1 - x0, y1 - y0)
+    retina.Frame { w: x1 - x0 + room, h: y1 - y0 + room, cx: (x0 + x1) * 0.5, cy: (y0 + y1) * 0.5, eye }
+}
+
+/// Names the picture a layer's recipe makes. The same recipe always has the same name, so a picture
+/// is only ever worked out once. The leading number changes when the renderer does.
+pub fn solid_name(l: retina.Layer) -> str {
+    let .Some(s) = l.solid else { return "" }
+    let look = s
+    look.wide = 0.0
+    if s.form is .Ball { look.turn = 0.0; look.tilt = 0.0; look.depth = 0.0; look.round = 0.0 }
+    let words = if s.form is .Text { relief_name(l) } else { "" }
+    "3d-${retina.hash_of(std.bytes.of_str("1|${std.json.encode(look)}|${l.fill.a}|$words"))}"
+}
+
+/// Brings a 3D layer's box and picture name in line with its recipe, about the same centre and at the
+/// same size on the page. `true` when the picture is now a different one.
+pub fn settle_solid(mut l: retina.Layer, assets: retina.Assets) -> bool {
+    let .Some(s) = l.solid else { return false }
+    let name = retina.solid_name(l)
+    if name == l.blob { return false }
+    let (hw, hh) = (0.4f32, 0.4f32)
+    if s.form is .Text {
+        if assets.face(l.font) is .Some(f) {
+            let o = outline_of(assets.faces[f], l.text)
+            hw = o.hw
+            hh = o.hh
+        }
+    }
+    let f = retina.frame_of(s, retina.bulk(s, hw, hh))
+    if s.wide > 0.0 {
+        let k = l.w / s.wide
+        let w = f.w * k
+        let h = f.h * k
+        l.x += (l.w - w) * 0.5
+        l.y += (l.h - h) * 0.5
+        l.w = w
+        l.h = h
+    } else {
+        // New: fits the box it was given.
+        let k = std.f32.min(l.w / f.w, l.h / f.h)
+        l.x += (l.w - f.w * k) * 0.5
+        l.y += (l.h - f.h * k) * 0.5
+        l.w = f.w * k
+        l.h = f.h * k
+    }
+    s.wide = f.w
+    l.solid = .Some(s)
+    l.blob = name
+    true
+}
+
+/// Makes a 3D layer another shape that takes up as much of the page as the last one did.
+pub fn reshape(mut l: retina.Layer, form: retina.Form, assets: retina.Assets) {
+    let .Some(s) = l.solid else { return }
+    if s.form == form { return }
+    let area = l.w * l.h
+    s.form = form
+    s.wide = 0.0
+    l.solid = .Some(s)
+    let _ = retina.settle_solid(mut l, assets)
+    let k = std.f32.sqrt(area / std.f32.max(l.w * l.h, 0.0001))
+    l.x += l.w * (1.0 - k) * 0.5
+    l.y += l.h * (1.0 - k) * 0.5
+    l.w *= k
+    l.h *= k
+}

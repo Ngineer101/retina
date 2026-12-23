@@ -1,0 +1,169 @@
+/// 3D objects in the window: their controls, and working out their pictures a little at a time
+/// between frames so everything else stays quick.
+namespace retina
+
+/// About how many pixels a finished picture has, and a first look at it.
+const FULL: f32 = 1000000.0
+const GLANCE: f32 = 26000.0
+/// The part of each frame spent on it, in nanoseconds.
+const SLICE: u64 = 12000000
+
+/// A finished picture is kept beside the design. It can always be worked out again, so losing one costs only time.
+priv fn render_path(dir: str, name: str) -> str { "$dir/renders/$name.png" }
+
+/// Loads the finished picture of a 3D layer, if it has been worked out before.
+pub fn load_render(dir: str, name: str) -> Option<image.Image> needs { std.sys.Fs } {
+    try { .Some(image.decode(std.sys.Fs.read(render_path(dir, name))?, image.Caps.default())?) } catch { _ => .None }
+}
+
+/// Matches every 3D layer to its recipe. Runs before anything is saved or drawn.
+pub fn App.settle_solids(mut a: retina.App) {
+    for i in 0..a.doc.layers.len() {
+        if a.doc.layers[i].solid is .Some(_) && retina.settle_solid(mut a.doc.layers[i], a.assets) { a.turned_ns = 0 }
+    }
+}
+
+pub fn App.current_solid(a: retina.App) -> Option<retina.Solid> {
+    match a.current() { .Some(i) => a.doc.layers[i].solid, .None => .None }
+}
+
+/// Whether a 3D object on the page is still being sharpened.
+pub fn App.sharpening(a: retina.App) -> bool {
+    for l in a.doc.layers { if l.solid is .Some(_) && !l.hidden && !a.sharp.contains(l.blob) { return true } }
+    false
+}
+
+/// Whether every 3D object in `doc` has its finished picture.
+pub fn App.finished(a: retina.App, dir: str, doc: retina.Doc) -> bool needs { std.sys.Fs } {
+    for l in doc.layers {
+        if l.solid is .Some(_) && !a.sharp.contains(l.blob) && !(std.sys.Fs.exists(render_path(dir, l.blob)) ?? false) { return false }
+    }
+    true
+}
+
+/// A rough picture for each 3D layer of `doc` that has none.
+pub fn App.glance(mut a: retina.App, doc: retina.Doc) needs { std.tasks.Tasks } {
+    for l in doc.layers {
+        if l.solid is .None || a.assets.picture(l.blob) is .Some(_) { continue }
+        fit_relief(mut a, l)
+        let t = retina.Tracer.start(l, a.relief, GLANCE)
+        for _i in 0..3u64 { let _ = t.step(a.relief, t.h) }
+        a.assets.pictures.push(retina.Picture.new(l.blob, t.picture()))
+    }
+}
+
+priv fn fit_relief(mut a: retina.App, l: retina.Layer) needs { std.tasks.Tasks } {
+    if l.solid is .Some(s) && s.form is .Text && !a.relief.fits(l) { a.relief = retina.Relief.build(l, a.assets) }
+}
+
+/// Does one frame's share of the work. `true` when there is more to do.
+pub fn App.sharpen(mut a: retina.App) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let missing = false
+    for l in a.doc.layers { if l.solid is .Some(_) && a.assets.picture(l.blob) is .None { missing = true } }
+    if missing {
+        // Rough pictures of recipes already left behind only take up memory.
+        let used: Vec<str> = []
+        for l in a.doc.layers { used.push(l.blob.clone()) }
+        let sharp = a.sharp.clone()
+        a.assets.pictures.retain { p => !p.hash.starts_with("3d-") || used.contains(p.hash) || sharp.contains(p.hash) }
+        let doc = a.doc.clone()
+        a.glance(doc)
+        a.art += 1
+        a.turned_ns = began
+        return true
+    }
+    // The selected object first, then whatever else is still rough.
+    let next: Option<u64> = .None
+    for i in 0..a.doc.layers.len() {
+        if a.doc.layers[i].solid is .None || a.doc.layers[i].hidden || a.sharp.contains(a.doc.layers[i].blob) { continue }
+        if next is .None || a.doc.layers[i].id == a.sel { next = .Some(i) }
+    }
+    let .Some(i) = next else {
+        a.tracer = retina.Tracer.none()
+        return false
+    }
+    let l = a.doc.layers[i].clone()
+    if a.tracer.name != l.blob {
+        // Still being changed: starting now would be wasted.
+        if !(a.grab is .None) || began - a.turned_ns < 180000000 { return true }
+        if retina.load_render(a.repo.dir, l.blob) is .Some(img) {
+            show_render(mut a, l.blob, move img)
+            a.sharp.push(l.blob.clone())
+            return true
+        }
+        fit_relief(mut a, l)
+        a.tracer = retina.Tracer.start(l, a.relief, FULL)
+    }
+    // Another layer's first look may have borrowed it.
+    fit_relief(mut a, l)
+    loop {
+        if a.tracer.step(a.relief, 12) {
+            let n = a.tracer.passes
+            if a.tracer.done() {
+                let img = a.tracer.picture()
+                let dir = a.repo.dir.clone()
+                // Not being able to keep it only means working it out again next time.
+                try {
+                    std.sys.Fs.make_dir_all("$dir/renders")?
+                    std.sys.Fs.write_atomic(render_path(dir, l.blob), image.png_encode(img)?)?
+                } catch { _ => {} }
+                show_render(mut a, l.blob, move img)
+                a.sharp.push(l.blob.clone())
+                a.tracer = retina.Tracer.none()
+                return true
+            }
+            if n < 4 || n % 6 == 0 { show_render(mut a, l.blob, a.tracer.picture()) }
+        }
+        if std.sys.Clock.now() - began >= SLICE { return true }
+    }
+}
+
+priv fn show_render(mut a: retina.App, name: str, move img: image.Image) {
+    let p = retina.Picture.new(name, move img)
+    match a.assets.picture(name) {
+        .Some(i) => { a.assets.pictures[i] = move p }
+        .None => a.assets.pictures.push(move p)
+    }
+    a.art += 1
+}
+
+pub fn form_name(f: retina.Form) -> str { match f { .Text => "3D text", .Ball => "Sphere", .Block => "Box" } }
+
+/// The controls for a 3D layer.
+pub fn solid_controls(a: retina.App, l: retina.Layer, s: retina.Solid, mut v: ui.View<retina.Msg>) {
+    v.row("form", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        choice(mut v, "text", "Text", s.form is .Text, .Fill, .Shape(.Text))
+        choice(mut v, "ball", "Sphere", s.form is .Ball, .Fill, .Shape(.Ball))
+        choice(mut v, "block", "Box", s.form is .Block, .Fill, .Shape(.Block))
+    }
+    if s.form is .Text {
+        let f = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 9.0, corners: .Squircle, bg: .Some(wash(0.045)), color: .Some(ink(INK)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        v.field("words", "Text", l.text, ui.FieldSpec { h: fixed(30.0), style: f }) { move t => .SolidText(t) }
+        retina.face_choices(a, l, mut v)
+    }
+    heading(mut v, "stuff-h", "Material")
+    v.row("stuff", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        choice(mut v, "gloss", "Gloss", s.stuff is .Gloss, .Fill, .Made(.Gloss))
+        choice(mut v, "metal", "Metal", s.stuff is .Metal, .Fill, .Made(.Metal))
+        choice(mut v, "glass", "Glass", s.stuff is .Glass, .Fill, .Made(.Glass))
+        choice(mut v, "matte", "Matte", s.stuff is .Matte, .Fill, .Made(.Matte))
+    }
+    retina.swatches(a, l.fill.a, mut v)
+    if !(s.stuff is .Matte) { retina.scrub(mut v, l, .Rough, 0.0, 1.0) }
+    if !(s.form is .Ball) {
+        heading(mut v, "shape-h", "Shape")
+        retina.scrub(mut v, l, .Depth, 0.0, 1.0)
+        retina.scrub(mut v, l, .Round, 0.0, 1.0)
+    }
+    heading(mut v, "view-h", "Angle and light")
+    if !(s.form is .Ball) {
+        retina.scrub(mut v, l, .Turn, 0.0 - 0.5, 0.5)
+        retina.scrub(mut v, l, .Tilt, 0.0 - 0.25, 0.25)
+    }
+    retina.scrub(mut v, l, .Light, 0.0 - 0.5, 0.5)
+    let note = type_of(mut v, 11.5, false, SOFT)
+    let busy = !a.sharp.contains(l.blob)
+    let done = if a.tracer.name == l.blob { (a.tracer.share() * 100.0).to_u64() } else { 0 }
+    v.text_box("note", if busy { "Sharpening, $done%" } else if s.form is .Ball { "Sharp" } else { "Double-click it, then drag to rotate" }, .Fill, .Hug, note)
+}

@@ -329,6 +329,7 @@ priv fn apply(mut d: retina.Doc, job: retina.Job, made: Vec<retina.Made>, mut pi
                     let (l, small) = move got
                     l.shadow = was.shadow
                     l.blob = retina.put_object(job.design, image.png_encode(small)?)?
+                    l.solid = .None
                     pics.push(retina.Picture.new(l.blob, move small))
                     d.layers[i] = move l
                     return true
@@ -374,7 +375,7 @@ priv fn apply(mut d: retina.Doc, job: retina.Job, made: Vec<retina.Made>, mut pi
 
 /// Swaps the picture in its frame, or adds a new layer when there was none to change.
 priv fn place_result(mut d: retina.Doc, job: retina.Job, hash: str, iw: f32, ih: f32) {
-    if d.index_of(job.layer) is .Some(i) { d.layers[i].blob = hash.clone(); return }
+    if d.index_of(job.layer) is .Some(i) { d.layers[i].blob = hash.clone(); d.layers[i].solid = .None; return }
     let first = d.layers.is_empty()
     let k = std.f32.min(d.w * 0.7 / iw, d.h * 0.7 / ih)
     let w = if first { d.w } else { iw * k }
@@ -394,6 +395,7 @@ pub fn App.export(mut a: retina.App, how: retina.ExportAs, mut c: ui.Cmds<retina
             .None => return
         }
     } catch { _ => { path = "${std.sys.Env.var("HOME") ?? "."}/$name" } }
+    if a.sharpening() { a.say("The 3D object is still being sharpened. Export once it's done.", mut c); return }
     let img = retina.render_page(a.doc, a.assets, if how is .Png2x { 2.0 } else { 1.0 })
     try {
         let bytes = if how is .Jpeg { image.jpeg_encode(img, 92)? } else { image.png_encode(img)? }

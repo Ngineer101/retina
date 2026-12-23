@@ -60,6 +60,8 @@ pub struct Layer {
     pub leading: f32 = 1.1
     pub tracking: f32 = 0.0
     pub align: u8 = 0
+    /// Image layers that are 3D objects: what `blob` is worked out from.
+    pub solid: Option<retina.Solid> = .None
 }
 
 @derive(Eq, Show, std.Json)

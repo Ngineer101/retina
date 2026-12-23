@@ -145,6 +145,7 @@ pub struct Painter {
     /// When the view last panned or zoomed.
     moved_ns: u64 = 0
     pictures: u64 = 0
+    art: u64 = 0
     /// The last drawing was at reduced resolution to keep up with the hand.
     rough: bool = false
     /// How long a full-resolution drawing takes, in nanoseconds.
@@ -172,7 +173,11 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
     if !(p.cam == a.cam) { p.moved_ns = now }
     let moving = !(a.grab is .None) || now - p.moved_ns < 120000000
     if a.editing() {
-        let same = p.dir == a.repo.dir && p.dpr == dpr && p.cam == a.cam && p.vw == a.vw && p.vh == a.vh && p.pictures == a.assets.pictures.len() && p.doc == a.doc
+        // Only the percentage shows between pictures, so the window is redrawn when that changes.
+        let shown = (a.tracer.share() * 100.0).to_u64()
+        let tracing = a.sharpen()
+        if shown != (a.tracer.share() * 100.0).to_u64() || a.art != p.art { w.invalidate() }
+        let same = p.art == a.art && p.dir == a.repo.dir && p.dpr == dpr && p.cam == a.cam && p.vw == a.vw && p.vh == a.vh && p.pictures == a.assets.pictures.len() && p.doc == a.doc
         if !same || (p.rough && !moving) {
             // Past one frame's budget, draw smaller while the hand is moving and sharpen on release.
             let rough = moving && p.cost > 14000000
@@ -189,7 +194,7 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
                 let bounds = retina.Clip { x0: x0.to_i64(), y0: y0.to_i64(), x1: x1.to_i64(), y1: y1.to_i64() }
                 // Under an unmoved camera, only what changed is drawn again.
                 let same_view = p.dir == a.repo.dir && p.scale == k && p.bounds == bounds && p.pictures == a.assets.pictures.len()
-                let dirty: Option<retina.Clip> = if same_view { retina.changed(p.doc, a.doc, cam) } else { .None }
+                let dirty: Option<retina.Clip> = if same_view && p.art == a.art { retina.changed(p.doc, a.doc, cam) } else { .None }
                 match dirty {
                     .Some(part) => retina.render_part(a.doc, a.assets, cam, bounds, part, mut p.part, mut p.px)
                     .None => retina.render(a.doc, a.assets, cam, bounds, mut p.px)
@@ -206,6 +211,7 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
                 a.shot_h = (y1 - y0) / k
             }
             p.rough = rough
+            p.art = a.art
             p.doc = a.doc.clone()
             p.dir = a.repo.dir.clone()
             p.cam = a.cam
@@ -215,7 +221,9 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
             p.pictures = a.assets.pictures.len()
             w.invalidate()
         }
-        if moving { return false }
+        if moving { return tracing }
+        // Pictures for the history wait until the object is worth showing.
+        if tracing && a.tracer.passes < 4 { return true }
         // Before and after, for the AI panel.
         if a.ai && a.outcome is .Some(o) && o.ok() && o.design == a.repo.dir {
             for h in [o.before.clone(), o.after.clone()] {
@@ -226,7 +234,7 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
                 }
             }
         }
-        if !a.history { return false }
+        if !a.history { return tracing }
         let (from, to) = a.film_range()
         for i in from..to {
             if !a.has_thumb(a.line[i]) {
@@ -235,7 +243,7 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
                 return true
             }
         }
-        return false
+        return tracing
     }
     p.dir = ""
     for i in 0..std.num.min(a.recents.len(), 40) {
@@ -261,9 +269,13 @@ priv fn make_thumb(mut a: retina.App, mut sh: ui.Window, dir: str, version: str)
             let repo = retina.Repo.open(dir)?
             let doc = repo.doc_at(version)?
             let _ = retina.load_assets(mut a.assets, dir, doc)
+            a.glance(doc)
             let small = retina.render_page(doc, a.assets, 360.0 / std.f32.max(doc.w, doc.h))
-            std.sys.Fs.make_dir_all("$dir/thumbs")?
-            std.sys.Fs.write_atomic(path, image.png_encode(small)?)?
+            // One with a rough 3D object in it is good enough for now, but not to keep.
+            if a.finished(dir, doc) {
+                std.sys.Fs.make_dir_all("$dir/thumbs")?
+                std.sys.Fs.write_atomic(path, image.png_encode(small)?)?
+            }
             img = .Some(small)
         } catch { _ => {} }
     }

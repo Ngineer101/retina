@@ -49,6 +49,8 @@ To open images from the terminal, pass their paths: `dist/Retina.app/Contents/Ma
 | Do this | Like this |
 | --- | --- |
 | Add an image, text, rectangle, ellipse | `I`, `T`, `R`, `O` |
+| Add a 3D object | `D` |
+| Rotate a 3D object | Double-click it, then drag |
 | Edit text | Double-click it, or press Return |
 | Move a photo inside its frame | Double-click the photo, then drag |
 | Keep proportions, or free them | Hold Shift while resizing |
@@ -61,6 +63,12 @@ To open images from the terminal, pass their paths: `dist/Retina.app/Contents/Ma
 | Undo, redo | Cmd-Z, Shift-Cmd-Z |
 | History, layers | `H`, `L` |
 
+## 3D
+
+Click the cube (or press `D`) to add 3D text, a sphere or a box. Choose a material (gloss, metal, glass or matte), a color, the depth and roundness, and where the light comes from. The page shows around the object, so it can sit behind or in front of anything else.
+
+Retina follows rays of light as they bounce, on your Mac and offline. You see a rough picture straight away and it sharpens while you carry on; export once it's done. A 3D object stays editable, including in old versions.
+
 ## Versions
 
 Every finished edit is saved as a version. There is no Save button to forget.
@@ -69,7 +77,7 @@ Every finished edit is saved as a version. There is no Save button to forget.
 - **Editing an old version starts a fork.** The original line stays exactly as it was, and you can switch between them.
 - **Undoing and then editing loses nothing.** The undone edits stay available under "Show undone edits".
 
-Designs live in `~/Library/Application Support/Retina`, one folder each. Images and versions are stored once under the BLAKE3 hash of their contents, so a hundred versions of a design hold one copy of its photo. Set `RETINA_HOME` to keep them elsewhere.
+Designs live in `~/Library/Application Support/Retina`, one folder each. Images and versions are stored once under the BLAKE3 hash of their contents, so a hundred versions of a design hold one copy of its photo. Finished 3D pictures are kept in `renders`, and are made again if you delete them. Set `RETINA_HOME` to keep them elsewhere.
 
 ## AI (optional)
 
@@ -99,7 +107,7 @@ blood check          # types, ownership and failures
 blood test core      # documents, text, rendering, history
 ```
 
-- `core/` is the engine: the document, type layout, the renderer and version history. It has no UI.
+- `core/` is the engine: the document, type layout, the renderer, 3D (`solid.blood` and `trace.blood`) and version history. It has no UI.
 - `app/` is the window: `state.blood` holds every action, `view.blood` draws, `main.blood` runs the loop.
 
 ## License

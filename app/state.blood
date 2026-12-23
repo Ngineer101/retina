@@ -22,6 +22,7 @@ pub enum Panel { None, Export, Sizes }
 pub enum Knob {
     Opacity, Radius, Shadow, Angle, Size, Leading, Tracking, Zoom
     Exposure, Contrast, Highlights, Shadows, Warmth, Tint, Saturation, Fade, Vignette
+    Turn, Tilt, Depth, Round, Rough, Light
 }
 
 @derive(Copy, Eq)
@@ -41,7 +42,11 @@ pub enum Msg {
     Undo, Redo, Delete, Duplicate, Save, Paste, Escape
     ZoomFit, ZoomIn, ZoomOut
     Reorder(retina.Order)
-    AddText, AddRect, AddEllipse, AddImage
+    AddText, AddRect, AddEllipse, AddImage, AddSolid
+    Shape(retina.Form)
+    Made(retina.Stuff)
+    SolidText(str)
+    KeepSolid(u64)
     Select(u64)
     ToggleHidden(u64)
     Scrub { knob: retina.Knob, value: f32, done: bool }
@@ -202,6 +207,18 @@ pub struct App {
     pub show_quiet: bool = false
     /// A hex colour half typed.
     pub hex_text: str = ""
+    /// The 3D object being sharpened, and the letter shapes it was last given.
+    pub tracer: retina.Tracer = retina.Tracer.none()
+    pub relief: retina.Relief = retina.Relief.none()
+    /// The 3D pictures that are finished.
+    pub sharp: Vec<str> = []
+    /// Goes up whenever a picture changes without the document changing.
+    pub art: u64 = 0
+    /// When a 3D object last changed.
+    pub turned_ns: u64 = 0
+    /// 3D words changed and not yet saved as a version; the number tells later changes apart.
+    pub retyped: bool = false
+    pub retype_id: u64 = 0
     pub now_ms: u64 = 0
     pub shot: ui.ImageId = ui.ImageId.none()
     pub shot_x: f32 = 0.0
@@ -256,6 +273,8 @@ pub fn App.say(mut a: retina.App, text: str, mut c: ui.Cmds<retina.Msg>) {
 /// Saves the document as a version and refreshes what the history shows.
 pub fn App.commit(mut a: retina.App, action: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
     let failed = false
+    a.settle_solids()
+    a.retyped = false
     if a.editing() { try { let _ = a.repo.commit(a.doc, action)? } catch { _ => { failed = true } } }
     if failed { a.say("Couldn't save this change. Check that the disk isn't full.", mut c) }
     a.refresh_line()
@@ -282,6 +301,10 @@ pub fn load_assets(mut assets: retina.Assets, dir: str, doc: retina.Doc) -> bool
     let all = true
     for l in doc.layers {
         if !(l.kind is .Image) || assets.picture(l.blob) is .Some(_) { continue }
+        if l.solid is .Some(_) {
+            if retina.load_render(dir, retina.solid_name(l)) is .Some(img) { assets.pictures.push(retina.Picture.new(l.blob, move img)) }
+            continue
+        }
         try {
             let img = retina.load_picture(retina.get_object(dir, l.blob)?)?
             assets.pictures.push(retina.Picture.new(l.blob, move img))
@@ -313,7 +336,7 @@ priv fn show_head(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys
 pub fn refresh_palette(mut a: retina.App) {
     let found: Vec<u32> = []
     for l in a.doc.layers {
-        if l.kind is .Image && found.is_empty() {
+        if l.kind is .Image && l.solid is .None && found.is_empty() {
             if a.assets.picture(l.blob) is .Some(i) {
                 let last = a.assets.pictures[i].levels.len() - 1
                 found = retina.palette(a.assets.pictures[i].levels[std.num.min(last, 2)], 8)
@@ -476,11 +499,11 @@ priv fn press(mut a: retina.App, x: f32, y: f32, clicks: u32, mut c: ui.Cmds<ret
                 a.caret = .Some(l.text.len())
                 return
             }
-            if clicks >= 2 && l.kind is .Image { a.reframing = !a.reframing }
+            if clicks >= 2 && l.kind is .Image && !(l.solid is .Some(s) && s.form is .Ball) { a.reframing = !a.reframing }
             // A picture filling the page is a backdrop: the first press only selects it, so
             // reaching for something on top of it never knocks it out of place.
             if !already && l.x <= 0.0 && l.y <= 0.0 && l.x + l.w >= a.doc.w && l.y + l.h >= a.doc.h { return }
-            a.grab = if a.reframing { .Reframe { x: px, y: py, px: l.pan_x, py: l.pan_y } } else { .Move { x: px, y: py, lx: l.x, ly: l.y } }
+            a.grab = if a.reframing && l.solid is .Some(s) { .Reframe { x: px, y: py, px: s.turn, py: s.tilt } } else if a.reframing { .Reframe { x: px, y: py, px: l.pan_x, py: l.pan_y } } else { .Move { x: px, y: py, lx: l.x, ly: l.y } }
             a.before = .Some(l)
         }
         .None => {
@@ -549,6 +572,14 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
         }
         .Reframe { x: fx, y: fy, px: ox, py: oy } => {
             let .Some(i) = a.current() else { return }
+            if a.doc.layers[i].solid is .Some(s) {
+                // The near side follows the hand: across the window is about half a turn.
+                let k = a.cam.scale * 0.008
+                s.turn = around(ox + (px - fx) * k)
+                s.tilt = std.f32.clamp(oy + (py - fy) * k, 0.0 - 1.5707964, 1.5707964)
+                a.doc.layers[i].solid = .Some(s)
+                return
+            }
             let (sx, sy) = slack(a.doc.layers[i], a.assets)
             let (s, c) = std.f32.sin_cos(a.doc.layers[i].rot)
             let dx = (px - fx) * c + (py - fy) * s
@@ -558,6 +589,9 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
         }
     }
 }
+
+/// An angle brought within half a turn either way.
+priv fn around(r: f32) -> f32 { std.f32.rem_euclid(r + 3.1415927, 6.2831855) - 3.1415927 }
 
 /// How far a picture can slide in its frame each way, in artboard units.
 priv fn slack(l: retina.Layer, assets: retina.Assets) -> (f32, f32) {
@@ -582,7 +616,7 @@ priv fn release(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.F
         .Move { .. } => a.commit("Moved $name", mut c)
         .Resize { .. } => a.commit("Resized $name", mut c)
         .Turn { .. } => a.commit("Turned $name", mut c)
-        .Reframe { .. } => a.commit("Reframed $name", mut c)
+        .Reframe { .. } => a.commit(if a.doc.layers[i].solid is .Some(_) { "Rotated $name" } else { "Reframed $name" }, mut c)
         _ => {}
     }
 }
@@ -635,12 +669,15 @@ priv fn text_key(mut a: retina.App, key: ui.KeyIn, mut c: ui.Cmds<retina.Msg>) -
 }
 
 pub fn knob_value(l: retina.Layer, k: retina.Knob) -> f32 {
+    let s = l.solid ?? retina.Solid {}
     match k {
         .Opacity => l.opacity, .Radius => l.radius / std.f32.max(std.f32.min(l.w, l.h) * 0.5, 1.0), .Shadow => l.shadow
         .Angle => l.fill.angle / 360.0, .Size => l.size, .Leading => l.leading, .Tracking => l.tracking, .Zoom => l.zoom
         .Exposure => l.adjust.exposure, .Contrast => l.adjust.contrast, .Highlights => l.adjust.highlights
         .Shadows => l.adjust.shadows, .Warmth => l.adjust.warmth, .Tint => l.adjust.tint
         .Saturation => l.adjust.saturation, .Fade => l.adjust.fade, .Vignette => l.adjust.vignette
+        .Turn => s.turn / 6.2831855, .Tilt => s.tilt / 6.2831855, .Light => s.light / 6.2831855
+        .Depth => s.depth, .Round => s.round, .Rough => s.rough
     }
 }
 
@@ -663,6 +700,18 @@ priv fn set_knob(mut l: retina.Layer, k: retina.Knob, v: f32) {
         .Saturation => { l.adjust.saturation = v }
         .Fade => { l.adjust.fade = v }
         .Vignette => { l.adjust.vignette = v }
+        .Turn | .Tilt | .Light | .Depth | .Round | .Rough => {
+            let .Some(s) = l.solid else { return }
+            match k {
+                .Turn => { s.turn = v * 6.2831855 }
+                .Tilt => { s.tilt = v * 6.2831855 }
+                .Light => { s.light = v * 6.2831855 }
+                .Depth => { s.depth = v }
+                .Round => { s.round = v }
+                _ => { s.rough = v }
+            }
+            l.solid = .Some(s)
+        }
     }
 }
 
@@ -672,6 +721,7 @@ pub fn knob_name(k: retina.Knob) -> str {
         .Leading => "Line height", .Tracking => "Spacing", .Zoom => "Zoom", .Exposure => "Exposure"
         .Contrast => "Contrast", .Highlights => "Highlights", .Shadows => "Shadows", .Warmth => "Warmth"
         .Tint => "Tint", .Saturation => "Saturation", .Fade => "Fade", .Vignette => "Vignette"
+        .Turn => "Turn", .Tilt => "Tilt", .Depth => "Depth", .Round => "Roundness", .Rough => "Blur", .Light => "Light"
     }
 }
 
@@ -701,11 +751,14 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, ui.desktop.Host, ui.desktop.CredentialHost } {
     // Buttons hand the keyboard back to the canvas, so typing and shortcuts carry on.
     let hand_back = match m {
-        .Undo | .Redo | .Delete | .Duplicate | .Reorder(_) | .AddRect | .AddEllipse | .AddImage | .ToggleHidden(_) | .Paint(_) | .PaintSecond(_)
+        .Undo | .Redo | .Delete | .Duplicate | .Reorder(_) | .AddRect | .AddEllipse | .AddImage | .AddSolid | .Shape(_) | .Made(_) | .ToggleHidden(_) | .Paint(_) | .PaintSecond(_)
         | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi | .CancelAi | .RetryAi | .DismissAi | .Compare(_) => true
         .Scrub { knob: _, value: _, done } => done
         _ => false
     }
+    // Typing 3D words saves one version when it pauses or something else is done, not one per letter.
+    let quiet = match m { .SolidText(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) => true, _ => false }
+    if a.retyped && !quiet { a.commit("Edited 3D text", mut c) }
     match move m {
         .Press { x, y, clicks, shift } => { let _ = shift; press(mut a, x, y, clicks, mut c) }
         .Hover { x, y, shift } => drag(mut a, x, y, shift)
@@ -793,6 +846,38 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             let s = std.f32.round(std.f32.min(a.doc.w, a.doc.h) * 0.4)
             add_layer(mut a, retina.Layer { id: 0, kind: .Ellipse, name: "Ellipse", x: (a.doc.w - s) * 0.5, y: (a.doc.h - s) * 0.5, w: s, h: s, fill: retina.Fill { a: 0xff7a45, b: 0xffd166 } }, "Added an ellipse", mut c)
         }
+        .AddSolid => {
+            finish_text(mut a, mut c)
+            let w = a.doc.w * 0.6
+            let h = a.doc.h * 0.6
+            if a.ai { a.ai = false; a.refit() }
+            add_layer(mut a, retina.Layer { id: 0, kind: .Image, name: "3D text", x: (a.doc.w - w) * 0.5, y: (a.doc.h - h) * 0.5, w, h, text: "3D", font: "Archivo Black", fill: retina.Fill { a: 0xff5a4f }, solid: .Some(retina.Solid {}) }, "Added a 3D object", mut c)
+        }
+        .Shape(form) => {
+            if a.current() is .Some(i) && a.doc.layers[i].solid is .Some(s) {
+                if a.doc.layers[i].name == retina.form_name(s.form) { a.doc.layers[i].name = retina.form_name(form) }
+                // A sphere can't be rotated.
+                if form is .Ball { a.reframing = false }
+                retina.reshape(mut a.doc.layers[i], form, a.assets)
+                a.commit(match form { .Text => "Made it 3D text", .Ball => "Made it a sphere", .Block => "Made it a box" }, mut c)
+            }
+        }
+        .Made(stuff) => {
+            if a.current() is .Some(i) && a.doc.layers[i].solid is .Some(s) {
+                s.stuff = stuff
+                a.doc.layers[i].solid = .Some(s)
+                a.commit("Changed the material", mut c)
+            }
+        }
+        .SolidText(t) => {
+            if a.current() is .Some(i) && a.doc.layers[i].solid is .Some(_) {
+                a.doc.layers[i].text = t
+                a.retyped = true
+                a.retype_id += 1
+                c.after(std.time.millis(900), .KeepSolid(a.retype_id))
+            }
+        }
+        .KeepSolid(id) => { if a.retyped && id == a.retype_id { a.commit("Edited 3D text", mut c) } }
         .AddImage => {
             finish_text(mut a, mut c)
             let picked: Vec<str> = []
@@ -968,6 +1053,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         }
         .ClearToast(id) => { if id == a.toast_id { a.toast = "" } }
     }
+    a.settle_solids()
     if hand_back && a.editing() { c.focus(stage_id()) }
     move c
 }
@@ -985,6 +1071,8 @@ pub fn App.open_editor(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { st
     a.started = true
     a.sel = 0
     a.assets.pictures = []
+    a.sharp = []
+    a.tracer = retina.Tracer.none()
     show_head(mut a, mut c)
     a.fit()
     c.focus(stage_id())
@@ -1022,7 +1110,7 @@ priv fn stage_key(mut a: retina.App, key: ui.KeyIn, mods: ui.Mods, repeat: bool,
         .Char { ch } => {
             if mods.cmd || mods.ctrl || repeat { return }
             match ch {
-                't' => c.send(.AddText), 'r' => c.send(.AddRect), 'o' => c.send(.AddEllipse)
+                't' => c.send(.AddText), 'd' => c.send(.AddSolid), 'r' => c.send(.AddRect), 'o' => c.send(.AddEllipse)
                 'i' => c.send(.AddImage), 'h' => c.send(.ToggleHistory), 'l' => c.send(.ToggleLayers), 'a' => c.send(.ToggleAi)
                 _ => {}
             }

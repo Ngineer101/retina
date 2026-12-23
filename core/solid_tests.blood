@@ -1,0 +1,160 @@
+namespace retina
+
+priv fn letters() -> retina.Assets needs { std.sys.Fs } fails { std.sys.IoError, retina.NotAFont } {
+    let f = retina.Face.parse("Poppins SemiBold", std.sys.Fs.read("assets/fonts/Poppins-SemiBold.ttf")?)?
+    retina.Assets { faces: [move f], pictures: [] }
+}
+
+priv fn solid(s: retina.Solid) -> retina.Layer {
+    retina.Layer { id: 1, kind: .Image, name: "3D", x: 100.0, y: 50.0, w: 300.0, h: 200.0, text: "O", fill: retina.Fill { a: 0xff3020 }, solid: .Some(s) }
+}
+
+/// Red, green, blue and coverage at a share of the way across and down.
+priv fn pick(img: image.Image, u: f32, v: f32) -> (u8, u8, u8, u8) {
+    let i = ((v * img.h.to_f32()).to_u64() * img.w.to_u64() + (u * img.w.to_f32()).to_u64()) * 4
+    (img.pixels[i], img.pixels[i + 1], img.pixels[i + 2], img.pixels[i + 3])
+}
+
+priv fn drawn(l0: retina.Layer, assets: retina.Assets, passes: u64) -> image.Image needs { std.tasks.Tasks } {
+    let l = l0.clone()
+    let _ = retina.settle_solid(mut l, assets)
+    let r = retina.Relief.build(l, assets)
+    let t = retina.Tracer.start(l, r, 4000.0)
+    for _i in 0..passes { let _ = t.step(r, t.h) }
+    t.picture()
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "designs saved before 3D still open" {
+    let old = std.json.encode(retina.Doc { w: 10.0, h: 10.0, bg: retina.Fill {}, layers: [retina.Layer { id: 1, kind: .Rect, name: "r" }] }).replace(",\"solid\":null", "")
+    assert !old.contains("solid")
+    let d = std.json.decode<retina.Doc>(old)?
+    assert d.layers.len() == 1 && d.layers[0].solid is .None
+}
+
+test "a 3D layer survives being saved" {
+    let l = solid(retina.Solid { stuff: .Glass, turn: 1.25 })
+    let back = std.json.decode<retina.Layer>(std.json.encode(l))?
+    assert back == l
+}
+
+test "changing the shape keeps the object's centre and scale" {
+    provide { std.sys.Host } {
+        let a = letters()?
+        let l = solid(retina.Solid { form: .Block })
+        assert retina.settle_solid(mut l, a)
+        assert near(l.x + l.w * 0.5, 250.0) && near(l.y + l.h * 0.5, 150.0)
+        let .Some(s) = l.solid else { assert false; return }
+        let unit = l.w / s.wide
+        assert !retina.settle_solid(mut l, a)
+        s.turn = 0.7
+        l.solid = .Some(s)
+        assert retina.settle_solid(mut l, a)
+        let .Some(now) = l.solid else { assert false; return }
+        assert near(l.w / now.wide, unit)
+        assert near(l.x + l.w * 0.5, 250.0) && near(l.y + l.h * 0.5, 150.0)
+    }
+}
+
+test "resizing a 3D layer doesn't call for a new picture" {
+    provide { std.sys.Host } {
+        let a = letters()?
+        let l = solid(retina.Solid {})
+        let _ = retina.settle_solid(mut l, a)
+        l.w *= 2.0
+        l.h *= 2.0
+        assert !retina.settle_solid(mut l, a)
+    }
+}
+
+test "a picture's name follows what can be seen" {
+    let l = solid(retina.Solid { form: .Ball })
+    let name = retina.solid_name(l)
+    l.solid = .Some(retina.Solid { form: .Ball, turn: 1.0, wide: 7.0 })
+    l.text = "other"
+    assert retina.solid_name(l) == name
+    l.fill.a = 0x00ff00
+    assert retina.solid_name(l) != name
+}
+
+test "a letter is solid and its counter is open" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let img = drawn(solid(retina.Solid { turn: 0.0, tilt: 0.0, depth: 0.0 }), letters()?, 1)
+        let (_, _, _, middle) = pick(img, 0.5, 0.5)
+        let (_, _, _, side) = pick(img, 0.12, 0.5)
+        let (_, _, _, corner) = pick(img, 0.03, 0.03)
+        assert middle == 0 && side == 255 && corner == 0
+    }
+}
+
+test "no words draw nothing" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let l = solid(retina.Solid {})
+        l.text = "  "
+        let img = drawn(l, letters()?, 1)
+        let (_, _, _, a) = pick(img, 0.5, 0.5)
+        assert a == 0
+    }
+}
+
+test "colour shows on a matte box, and glass lets the page through" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let a = letters()?
+        let (r, g, _, cover) = pick(drawn(solid(retina.Solid { form: .Block, stuff: .Matte }), a, 2), 0.5, 0.5)
+        assert cover == 255 && r > 90 && r.to_u64() > g.to_u64() * 2
+        let (_, _, _, through) = pick(drawn(solid(retina.Solid { form: .Ball, stuff: .Glass, rough: 0.0 }), a, 2), 0.5, 0.5)
+        assert through > 20 && through < 200
+    }
+}
+
+test "the same recipe always makes the same picture, however its rows are split" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let a = letters()?
+        let l = solid(retina.Solid {})
+        let _ = retina.settle_solid(mut l, a)
+        let r = retina.Relief.build(l, a)
+        let one = retina.Tracer.start(l, r, 2000.0)
+        let two = retina.Tracer.start(l, r, 2000.0)
+        assert one.step(r, one.h)
+        while !two.step(r, 7) {}
+        assert one.picture().pixels == two.picture().pixels
+    }
+}
+
+test "every shape turned any way stays inside its picture" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let a = letters()?
+        for form in [retina.Form.Text, .Block, .Ball] {
+            for turn in [0.0f32, 0.9, 1.5707964, 3.0] {
+                let l = solid(retina.Solid { form, turn, tilt: 0.6, depth: 1.0, round: 0.0 })
+                l.text = "MW"
+                let img = drawn(l, a, 1)
+                // The edge may brush the outermost pixels but never fill them, as a cut-off object would.
+                let cut: u64 = 0
+                for x in 0..img.w.to_u64() {
+                    if img.pixels[x * 4 + 3] > 200 || img.pixels[((img.h.to_u64() - 1) * img.w.to_u64() + x) * 4 + 3] > 200 { cut += 1 }
+                }
+                assert cut == 0
+                let (_, _, _, middle) = pick(img, 0.5, 0.5)
+                if !(form is .Text) { assert middle == 255 }
+            }
+        }
+    }
+}
+
+test "another shape takes up as much of the page, and going back undoes it" {
+    provide { std.sys.Host } {
+        let a = letters()?
+        let l = solid(retina.Solid {})
+        l.text = "Hello"
+        let _ = retina.settle_solid(mut l, a)
+        let first = l.clone()
+        for form in [retina.Form.Ball, .Block, .Text] {
+            retina.reshape(mut l, form, a)
+            assert std.f32.abs(l.w * l.h / (first.w * first.h) - 1.0) < 0.001
+            assert near(l.x + l.w * 0.5, 250.0) && near(l.y + l.h * 0.5, 150.0)
+        }
+        assert near(l.w, first.w) && l.blob == first.blob
+    }
+}
