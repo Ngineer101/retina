@@ -37,7 +37,7 @@ priv fn run() -> u8
             return 1
         } }
     }
-    let sh = ui.Window.open(1280.0, 820.0, "Retina", ui.tokens.Theme.Light, ui.SurfaceMode.Standard { min_w_pt: 880.0, min_h_pt: 600.0 })
+    let sh = ui.Window.open(1280.0, 820.0, "Retina", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 880.0, min_h_pt: 600.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("retina: couldn't open a window")
         return 2

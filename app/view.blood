@@ -1,10 +1,15 @@
 /// The window. The artwork is the interface: panels float over it and appear only when they apply.
 namespace retina
 
-const INK: u32 = 0x14161a
-const SOFT: u32 = 0x656b75
-const FAINT: u32 = 0xe4e6ea
-const BLUE: u32 = 0x0a6cff
+/// Behind everything, dark and neutral so it never tints how the artwork's colors look.
+const FLOOR: u32 = 0x121315
+const PANEL: u32 = 0x1e2024
+const INK: u32 = 0xf1f2f4
+/// Words on an `INK` fill.
+const ON_INK: u32 = 0x121315
+const SOFT: u32 = 0x9ba1ab
+const FAINT: u32 = 0x33363c
+const BLUE: u32 = 0x5b9bff
 const SWATCHES: [u32; 14] = [0xffffff, 0xf4efe6, 0xc9cdd3, 0x14161a, 0xff5a4f, 0xff9f43, 0xffd166, 0x2fb67c, 0x19a7ce, 0x0a6cff, 0x5b4bdb, 0xb15ddb, 0xff7eb6, 0x6b4f3a]
 
 struct Size { name: str, note: str, w: f32, h: f32 }
@@ -21,6 +26,8 @@ fn sizes() -> Vec<retina.Size> {
 }
 
 priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+/// A light tint over a dark surface. Colors mix in linear light, where a little white goes far.
+priv fn wash(strength: f32) -> ui.Color { ui.Color.from_rgb(INK, strength * 0.35) }
 priv fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
 
 priv fn type_of(mut v: ui.View<retina.Msg>, pt: f32, strong: bool, rgb: u32) -> ui.StyleId {
@@ -29,8 +36,8 @@ priv fn type_of(mut v: ui.View<retina.Msg>, pt: f32, strong: bool, rgb: u32) -> 
 
 priv fn card(mut v: ui.View<retina.Msg>, pad: f32, radius: f32) -> ui.StyleId {
     v.style(ui.Style {
-        pad: ui.Insets.all(pad), radius, corners: .Squircle, bg: .Some(ink(0xffffff)), border: .Some(ui.Color.from_rgb(0x0b1220, 0.06)), border_w: 1.0
-        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.12
+        pad: ui.Insets.all(pad), radius, corners: .Squircle, bg: .Some(ink(PANEL)), border: .Some(wash(0.08)), border_w: 1.0
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.4
     })
 }
 
@@ -47,8 +54,8 @@ priv fn solid(mut v: ui.View<retina.Msg>) {
 /// A quiet square button holding an icon.
 priv fn tool(mut v: ui.View<retina.Msg>, key: str, name: str, which: retina.Icon, size: f32, on: bool, live: bool, move msg: retina.Msg) {
     let style = v.style(ui.Style {
-        radius: 9.0, corners: .Squircle, bg: if on { .Some(ui.Color.from_rgb(INK, 0.09)) } else { .None }
-        hover_bg: if live { .Some(ui.Color.from_rgb(INK, 0.06)) } else { .None }, pressed_bg: .Some(ui.Color.from_rgb(INK, 0.12)), opacity: if live { 1.0 } else { 0.28 }
+        radius: 9.0, corners: .Squircle, bg: if on { .Some(wash(0.09)) } else { .None }
+        hover_bg: if live { .Some(wash(0.06)) } else { .None }, pressed_bg: .Some(wash(0.12)), opacity: if live { 1.0 } else { 0.28 }
     })
     v.col(key, ui.Box { style, w: fixed(size), h: fixed(size), align: .Center, justify: .Center }) { mut v =>
         v.on_click(msg)
@@ -59,8 +66,8 @@ priv fn tool(mut v: ui.View<retina.Msg>, key: str, name: str, which: retina.Icon
 
 priv fn choice(mut v: ui.View<retina.Msg>, key: str, label: str, on: bool, w: ui.Sizing, move msg: retina.Msg) {
     let style = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.05) })
-        hover_bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.09) }), color: .Some(ink(if on { 0xffffff } else { INK })), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { wash(0.05) })
+        hover_bg: .Some(if on { ink(INK) } else { wash(0.09) }), color: .Some(ink(if on { ON_INK } else { INK })), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
     })
     v.button_box(key, label, w, fixed(28.0), style, msg)
 }
@@ -78,7 +85,7 @@ pub fn draw(a: retina.App, mut v: ui.View<retina.Msg>) {
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
     v.key(.Char { ch: ']' }, ui.Mods { cmd: true }, .Reorder(.Up))
     v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Reorder(.Down))
-    let root = v.style(ui.Style { bg: .Some(ink(0xeceef1)) })
+    let root = v.style(ui.Style { bg: .Some(ink(FLOOR)) })
     v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
         if a.editing() { editor(a, mut v) } else { home(a, mut v) }
         if !a.toast.is_empty() { toast(a, mut v) }
@@ -92,7 +99,7 @@ priv fn toast(a: retina.App, mut v: ui.View<retina.Msg>) {
             fade_enter: true, fade_exit: true, shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.2
         })
         v.row("bubble", ui.Box { style: s, w: .Hug, h: .Hug }) { mut v =>
-            let words = type_of(mut v, 13.0, false, 0xffffff)
+            let words = type_of(mut v, 13.0, false, ON_INK)
             v.text("message", a.toast, words)
         }
     }
@@ -107,58 +114,71 @@ priv fn ago(then: u64, now: u64) -> str {
     "${m / 1440} days ago"
 }
 
+/// Page shapes to start from, and the designs made so far.
 priv fn home(a: retina.App, mut v: ui.View<retina.Msg>) {
-    let wide = std.f32.min(v.vw - 96.0, 1060.0)
-    let page = v.style(ui.Style { pad: ui.Insets { left: (v.vw - wide) * 0.5, top: 64.0, right: 0.0, bottom: 48.0 } })
-    v.scroll("home", ui.Box { style: page, w: .Fill, h: .Fill, gap: 28.0 }) { mut v =>
-        let title = type_of(mut v, 34.0, true, INK)
-        v.text("title", "Start something beautiful", title)
-        v.row("sizes", ui.Box { w: fixed(wide), h: .Hug, gap: 14.0 }) { mut v =>
-            let all = sizes()
-            for i in 0..all.len() {
-                let s = v.style(ui.Style {
-                    radius: 16.0, corners: .Squircle, bg: .Some(ink(0xffffff)), hover_bg: .Some(ink(0xfafbfc)), pad: ui.Insets.all(14.0)
-                    shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: 0.06
-                })
-                v.col_ix(i, ui.Box { style: s, w: .Fill, h: fixed(158.0), align: .Center, gap: 3.0 }) { mut v =>
-                    v.on_click(.New { w: all[i].w, h: all[i].h })
-                    v.describe(0, "New ${all[i].name} design")
-                    v.col("shape", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        let k = std.f32.min(78.0 / all[i].w, 78.0 / all[i].h)
-                        let p = v.style(ui.Style { radius: 5.0, bg: .Some(ink(0xe9f0ff)), border: .Some(ui.Color.from_rgb(BLUE, 0.55)), border_w: 1.5 })
-                        v.rect("page", ui.Box { style: p, w: fixed(all[i].w * k), h: fixed(all[i].h * k) })
-                    }
-                    let n = type_of(mut v, 13.0, true, INK)
-                    v.text("name", all[i].name, n)
-                    let q = type_of(mut v, 11.5, false, SOFT)
-                    v.text("note", all[i].note, q)
-                }
-            }
-        }
-        if !a.recents.is_empty() {
-            let h = type_of(mut v, 17.0, true, INK)
-            v.text("recent", "Recent", h)
-            let across = std.num.max((wide / 214.0).to_u64(), 1)
-            let row: u64 = 0
-            while row * across < a.recents.len() {
-                v.row_ix(row, ui.Box { w: fixed(wide), h: .Hug, gap: 18.0 }) { mut v =>
-                    for i in row * across..std.num.min((row + 1) * across, a.recents.len()) {
-                        let s = v.style(ui.Style { radius: 14.0, corners: .Squircle, hover_bg: .Some(ui.Color.from_rgb(INK, 0.04)), pad: ui.Insets.all(8.0) })
-                        v.col_ix(i, ui.Box { style: s, w: fixed(196.0), h: .Hug, gap: 4.0 }) { mut v =>
-                            v.on_click(.OpenDesign(a.recents[i].dir.clone()))
-                            v.describe(0, "Open ${a.recents[i].title}")
-                            v.col("frame", ui.Box { w: .Fill, h: fixed(180.0), align: .Center, justify: .End }) { mut v => thumb(a, mut v, a.recents[i].head, 180.0, 180.0) }
+    if a.recents.is_empty() {
+        v.col("home", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => shapes(mut v) }
+        return
+    }
+    // Whole columns only, so the grid sits centred however wide the window is.
+    let across = std.num.max(((v.vw - 96.0 + GRID_GAP) / (GRID_W + GRID_GAP)).to_u64(), 1)
+    across = std.num.min(across, std.num.min(a.recents.len(), 5))
+    let wide = across.to_f32() * (GRID_W + GRID_GAP) - GRID_GAP
+    let page = v.style(ui.Style { pad: ui.Insets.xy(0.0, 48.0) })
+    v.scroll("home", ui.Box { style: page, w: .Fill, h: .Fill, gap: 32.0 }) { mut v =>
+        v.row("new", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => shapes(mut v) }
+        let row: u64 = 0
+        while row * across < a.recents.len() {
+            let tall: f32 = 0.0
+            for i in row * across..std.num.min((row + 1) * across, a.recents.len()) { tall = std.f32.max(tall, thumb_h(a, a.recents[i].head, GRID_W - 22.0)) }
+            v.row_ix(row, ui.Box { w: .Fill, h: .Hug, gap: GRID_GAP, pad: ui.Insets { left: (v.vw - wide) * 0.5, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                for i in row * across..std.num.min((row + 1) * across, a.recents.len()) {
+                    let s = v.style(ui.Style { radius: 14.0, corners: .Squircle, hover_bg: .Some(wash(0.06)), pad: ui.Insets.all(10.0) })
+                    v.col_ix(i, ui.Box { style: s, w: fixed(GRID_W), h: .Hug, gap: 10.0 }) { mut v =>
+                        v.on_click(.OpenDesign(a.recents[i].dir.clone()))
+                        v.describe(0, "Open ${a.recents[i].title}")
+                        v.col("frame", ui.Box { w: .Fill, h: fixed(tall + 2.0), align: .Center, justify: .End }) { mut v => thumb(a, mut v, a.recents[i].head, GRID_W - 22.0, GRID_W - 22.0) }
+                        v.row("words", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                             let n = type_of(mut v, 13.0, true, INK)
-                            v.text("name", a.recents[i].title, n)
+                            v.text_box("name", a.recents[i].title, .Fill, fixed(18.0), n)
                             let q = type_of(mut v, 11.5, false, SOFT)
                             v.text("when", ago(a.recents[i].touched_ms, a.now_ms), q)
                         }
                     }
                 }
-                row += 1
+            }
+            row += 1
+        }
+    }
+}
+
+const GRID_W: f32 = 220.0
+const GRID_GAP: f32 = 16.0
+
+priv fn shapes(mut v: ui.View<retina.Msg>) {
+    v.row("sizes", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+        let all = sizes()
+        for i in 0..all.len() {
+            let s = v.style(ui.Style { radius: 14.0, corners: .Squircle, hover_bg: .Some(wash(0.06)), pressed_bg: .Some(wash(0.1)), pad: ui.Insets.all(10.0) })
+            v.col_ix(i, ui.Box { style: s, w: fixed(92.0), h: fixed(92.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.on_click(.New { w: all[i].w, h: all[i].h })
+                v.describe(0, "New ${all[i].name} design, ${all[i].note}")
+                v.col("shape", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    let k = std.f32.min(44.0 / all[i].w, 44.0 / all[i].h)
+                    let p = v.style(ui.Style { radius: 4.0, border: .Some(ink(SOFT)), border_w: 1.5 })
+                    v.rect("page", ui.Box { style: p, w: fixed(all[i].w * k), h: fixed(all[i].h * k) })
+                }
+                let n = type_of(mut v, 12.0, false, INK)
+                v.text("name", all[i].name, n)
             }
         }
     }
+}
+
+/// How tall `thumb` draws a version in a square of `side`.
+priv fn thumb_h(a: retina.App, version: str, side: f32) -> f32 {
+    for t in a.thumbs { if t.version == version && !t.image.is_none() { return t.h * std.f32.min(side / t.w, side / t.h) } }
+    side * 0.8
 }
 
 /// A version's picture, fitted in `w` by `h`; a quiet placeholder until it is drawn.
@@ -166,7 +186,7 @@ priv fn thumb(a: retina.App, mut v: ui.View<retina.Msg>, version: str, w: f32, h
     for t in a.thumbs {
         if t.version == version && !t.image.is_none() {
             let k = std.f32.min(w / t.w, h / t.h)
-            let s = v.style(ui.Style { bg: .Some(ink(0xffffff)), border: .Some(ui.Color.from_rgb(INK, 0.12)), border_w: 1.0 })
+            let s = v.style(ui.Style { bg: .Some(ink(FAINT)) })
             v.col("mat", ui.Box { style: s, w: fixed(t.w * k + 2.0), h: fixed(t.h * k + 2.0), pad: ui.Insets.all(1.0) }) { mut v => v.image("thumb", ui.Size { w: t.w * k, h: t.h * k }, t.image) }
             return
         }
@@ -177,12 +197,12 @@ priv fn thumb(a: retina.App, mut v: ui.View<retina.Msg>, version: str, w: f32, h
 
 priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
     v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        let base = v.style(ui.Style { bg: .Some(ink(0xeceef1)) })
+        let base = v.style(ui.Style { bg: .Some(ink(FLOOR)) })
         v.rect("floor", ui.Box { style: base, w: .Fill, h: .Fill })
-        // The page's own shadow lifts it off the background.
-        v.col("page-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.cam.ox, top: a.cam.oy, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let s = v.style(ui.Style { bg: .Some(ink(0xffffff)), shadow_blur: 30.0, shadow_dy: 8.0, shadow_alpha: 0.14, transition: .Snap })
-            v.rect("page", ui.Box { style: s, w: fixed(a.doc.w * a.cam.scale), h: fixed(a.doc.h * a.cam.scale) })
+        // A hairline just outside the page keeps a dark page's edge visible.
+        v.col("page-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.cam.ox - 1.0, top: a.cam.oy - 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let s = v.style(ui.Style { bg: .Some(ink(FLOOR)), border: .Some(ink(FAINT)), border_w: 1.0, transition: .Snap })
+            v.rect("page", ui.Box { style: s, w: fixed(a.doc.w * a.cam.scale + 2.0), h: fixed(a.doc.h * a.cam.scale + 2.0) })
         }
         if !a.shot.is_none() {
             let k = a.cam.scale
@@ -296,7 +316,7 @@ priv fn top_bar(a: retina.App, mut v: ui.View<retina.Msg>) {
         let s = card(mut v, 5.0, 14.0)
         v.row("left", ui.Box { style: s, w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
             tool(mut v, "home", "All designs", .Back, 30.0, false, true, .Home)
-            let f = v.style(ui.Style { pad: ui.Insets.xy(6.0, 7.0), radius: 8.0, hover_bg: .Some(ui.Color.from_rgb(INK, 0.05)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink(INK)) })
+            let f = v.style(ui.Style { pad: ui.Insets.xy(6.0, 7.0), radius: 8.0, bg: .Some(ink(PANEL)), hover_bg: .Some(wash(0.05)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink(INK)) })
             v.field("title", "Design name", a.repo.refs.title, ui.FieldSpec { w: fixed(170.0), h: fixed(30.0), style: f }) { move t => .Rename(t) }
         }
         solid(mut v)
@@ -310,7 +330,7 @@ priv fn top_bar(a: retina.App, mut v: ui.View<retina.Msg>) {
                 tool(mut v, "history", "History", .History, 30.0, a.history, true, .ToggleHistory)
                 v.spacer("gap", fixed(4.0), fixed(1.0))
                 let e = v.style(ui.Style {
-                    radius: 9.0, corners: .Squircle, bg: .Some(ink(INK)), hover_bg: .Some(ink(0x2b2f36)), color: .Some(ink(0xffffff)), font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
+                    radius: 9.0, corners: .Squircle, bg: .Some(ink(INK)), hover_bg: .Some(ink(0xffffff)), color: .Some(ink(ON_INK)), font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
                 })
                 v.button_box("export", "Export", fixed(74.0), fixed(30.0), e, .Open(.Export))
             }
@@ -331,7 +351,7 @@ priv fn top_bar(a: retina.App, mut v: ui.View<retina.Msg>) {
 }
 
 priv fn menu_row(mut v: ui.View<retina.Msg>, key: str, name: str, note: str, move msg: retina.Msg) {
-    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 8.0), hover_bg: .Some(ui.Color.from_rgb(INK, 0.05)) })
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 8.0), hover_bg: .Some(wash(0.05)) })
     v.col(key, ui.Box { style: s, w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
         v.on_click(msg)
         v.describe(0, name)
@@ -364,7 +384,7 @@ priv fn tools(a: retina.App, mut v: ui.View<retina.Msg>) {
 priv fn ai_panel(a: retina.App, mut v: ui.View<retina.Msg>) {
     let s = card(mut v, 14.0, 18.0)
     let blank = if a.key.is_empty() { a.key_text.is_empty() } else { a.prompt.is_empty() }
-    let input = v.style(ui.Style { pad: ui.Insets.xy(12.0, 9.0), radius: 10.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.05)), color: .Some(ink(if blank { SOFT } else { INK })), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+    let input = v.style(ui.Style { pad: ui.Insets.xy(12.0, 9.0), radius: 10.0, corners: .Squircle, bg: .Some(wash(0.05)), color: .Some(ink(if blank { SOFT } else { INK })), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
     v.col("ai", ui.Box { style: s, w: fixed(460.0), h: .Hug, gap: 10.0 }) { mut v =>
         let head = type_of(mut v, 13.0, true, INK)
         let note = type_of(mut v, 11.5, false, SOFT)
@@ -415,7 +435,7 @@ priv fn layer_list(a: retina.App, mut v: ui.View<retina.Msg>) {
             for k in 0..std.num.min(n, 14) {
                 let l = a.doc.layers[n - 1 - k]
                 let on = l.id == a.sel
-                let r = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets { left: 10.0, top: 3.0, right: 4.0, bottom: 3.0 }, bg: if on { .Some(ui.Color.from_rgb(BLUE, 0.1)) } else { .None }, hover_bg: .Some(ui.Color.from_rgb(if on { BLUE } else { INK }, if on { 0.1 } else { 0.05 })) })
+                let r = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets { left: 10.0, top: 3.0, right: 4.0, bottom: 3.0 }, bg: if on { .Some(ui.Color.from_rgb(BLUE, 0.07)) } else { .None }, hover_bg: .Some(if on { ui.Color.from_rgb(BLUE, 0.07) } else { wash(0.05) }) })
                 v.row_ix(l.id, ui.Box { style: r, w: .Fill, h: fixed(34.0), align: .Center, gap: 9.0 }) { mut v =>
                     v.on_click(.Select(l.id))
                     v.describe(0, l.name)
@@ -449,7 +469,7 @@ priv fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f
         _ => "${std.f32.round(val * 100.0).to_i64()}"
     }
     let name = retina.knob_name(k)
-    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.045)), hover_bg: .Some(ui.Color.from_rgb(INK, 0.07)), clip_children: true })
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, bg: .Some(wash(0.045)), hover_bg: .Some(wash(0.07)), clip_children: true })
     v.stack(name, ui.Box { style: s, w: fixed(PANEL_W), h: fixed(28.0) }) { mut v =>
         v.on_drag { e =>
             match e.kind {
@@ -467,7 +487,7 @@ priv fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f
         let from = std.f32.min(t, zero)
         let to = std.f32.max(t, zero)
         v.row("fill", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: from * PANEL_W, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BLUE, 0.16)), transition: .Snap })
+            let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BLUE, 0.13)), transition: .Snap })
             v.rect("bar", ui.Box { style: bar, w: fixed((to - from) * PANEL_W), h: .Fill })
         }
         v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
@@ -530,8 +550,8 @@ priv fn image_controls(l: retina.Layer, mut v: ui.View<retina.Msg>) {
             for n in r * 4..r * 4 + 4 {
                 let on = all[n].adjust == l.adjust
                 let s = v.style(ui.Style {
-                    radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.05) }), hover_bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.09) })
-                    color: .Some(ink(if on { 0xffffff } else { INK })), font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center)
+                    radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { wash(0.05) }), hover_bg: .Some(if on { ink(INK) } else { wash(0.09) })
+                    color: .Some(ink(if on { ON_INK } else { INK })), font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center)
                 })
                 v.button_box(all[n].name, all[n].name, .Fill, fixed(28.0), s, .Look(n))
             }
@@ -561,8 +581,8 @@ priv fn text_controls(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>
                 let name = a.assets.faces[k].name
                 let on = name == l.font
                 let s = v.style(ui.Style {
-                    radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.05) }), hover_bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.09) })
-                    color: .Some(ink(if on { 0xffffff } else { INK })), font: ui.Font.aligned(11.5, ui.FACE_USER + k.to_u8(), .Center)
+                    radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { wash(0.05) }), hover_bg: .Some(if on { ink(INK) } else { wash(0.09) })
+                    color: .Some(ink(if on { ON_INK } else { INK })), font: ui.Font.aligned(11.5, ui.FACE_USER + k.to_u8(), .Center)
                 })
                 v.button_box(name, name.replace(" SemiBold", " Bold"), .Fill, fixed(30.0), s, .Font(name.clone()))
             }
@@ -580,7 +600,7 @@ priv fn text_controls(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>
 }
 
 priv fn swatch(mut v: ui.View<retina.Msg>, ix: u64, rgb: u32, on: bool) {
-    let s = v.style(ui.Style { corners: .Circle, radius: 13.0, bg: .Some(ink(rgb)), border: .Some(if on { ink(BLUE) } else { ui.Color.from_rgb(INK, 0.14) }), hover_border: .Some(ink(BLUE)), border_w: if on { 2.5 } else { 1.0 } })
+    let s = v.style(ui.Style { corners: .Circle, radius: 13.0, bg: .Some(ink(rgb)), border: .Some(if on { ink(BLUE) } else { ui.Color.from_rgb(INK, 0.12) }), hover_border: .Some(ink(BLUE)), border_w: if on { 2.5 } else { 1.0 } })
     v.col_at("swatch", ix, ui.Box { style: s, w: fixed(26.0), h: fixed(26.0) }) { mut v =>
         v.on_click(.Paint(rgb))
         v.describe(0, "Color ${retina.hex(rgb)}")
@@ -613,7 +633,7 @@ priv fn paint(a: retina.App, mut v: ui.View<retina.Msg>) {
             for n in r * 7..r * 7 + 7 { swatch(mut v, n, SWATCHES[n], SWATCHES[n] == now) }
         }
     }
-    let s = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 9.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.045)), color: .Some(ink(INK)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let s = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 9.0, corners: .Squircle, bg: .Some(wash(0.045)), color: .Some(ink(INK)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     v.field("hex", "Hex color", if a.hex_text.is_empty() { retina.hex(now) } else { a.hex_text.clone() }, ui.FieldSpec { h: fixed(28.0), style: s }) { move t => .PaintHex(t) }
 }
 
@@ -639,7 +659,7 @@ priv fn film(a: retina.App, mut v: ui.View<retina.Msg>) {
                 }
                 v.space()
                 let blank = a.repo.mark_of(a.repo.refs.head) is .None
-                let n = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.045)), color: .Some(ink(if blank { SOFT } else { INK })), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+                let n = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, corners: .Squircle, bg: .Some(wash(0.045)), color: .Some(ink(if blank { SOFT } else { INK })), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
                 v.field("name", "Name this version", a.repo.mark_of(a.repo.refs.head) ?? "", ui.FieldSpec { w: fixed(180.0), h: fixed(28.0), style: n }) { move t => .NameVersion(t) }
                 choice(mut v, "new-fork", "Fork from here", false, .Hug, .Fork)
             }
@@ -651,7 +671,7 @@ priv fn film(a: retina.App, mut v: ui.View<retina.Msg>) {
                     k -= 1
                     let on = a.line[k] == a.repo.refs.head
                     let named = a.repo.mark_of(a.line[k]) is .Some(_)
-                    let c = v.style(ui.Style { radius: 10.0, corners: .Squircle, bg: if on { .Some(ui.Color.from_rgb(BLUE, 0.12)) } else { .None }, hover_bg: .Some(ui.Color.from_rgb(if on { BLUE } else { INK }, if on { 0.12 } else { 0.05 })), pad: ui.Insets.xy(4.0, 4.0) })
+                    let c = v.style(ui.Style { radius: 10.0, corners: .Squircle, bg: if on { .Some(ui.Color.from_rgb(BLUE, 0.07)) } else { .None }, hover_bg: .Some(if on { ui.Color.from_rgb(BLUE, 0.07) } else { wash(0.05) }), pad: ui.Insets.xy(4.0, 4.0) })
                     v.col_ix(k, ui.Box { style: c, w: fixed(FILM_ITEM), h: fixed(80.0), align: .Center, gap: 3.0 }) { mut v =>
                         v.on_click(.Visit { fork: a.repo.refs.on, version: a.line[k].clone() })
                         v.describe(0, "Version: ${a.actions[k]}")
