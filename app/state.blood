@@ -1,0 +1,1003 @@
+/// What the window shows and every way a person can change it. `update` is the only writer.
+namespace retina
+
+@derive(Copy, Eq)
+pub enum Grab {
+    None
+    Pan { x: f32, y: f32 }
+    /// Dragging a layer from where it and the pointer started.
+    Move { x: f32, y: f32, lx: f32, ly: f32 }
+    /// `hx`/`hy` are -1, 0 or 1: which side or corner is held.
+    Resize { hx: f32, hy: f32 }
+    Turn { from: f32, rot: f32 }
+    /// Sliding a picture inside its frame.
+    Reframe { x: f32, y: f32, px: f32, py: f32 }
+}
+
+@derive(Copy, Eq)
+pub enum Panel { None, Export, Ai, Sizes }
+
+/// A number the inspector can scrub.
+@derive(Copy, Eq)
+pub enum Knob {
+    Opacity, Radius, Shadow, Angle, Size, Leading, Tracking, Zoom
+    Exposure, Contrast, Highlights, Shadows, Warmth, Tint, Saturation, Fade, Vignette
+}
+
+@derive(Copy, Eq)
+pub enum Order { Up, Down }
+
+@derive(Copy, Eq)
+pub enum ExportAs { Png, Png2x, Jpeg }
+
+pub enum Msg {
+    Press { x: f32, y: f32, clicks: u32, shift: bool }
+    Hover { x: f32, y: f32, shift: bool }
+    Release
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, zoom: bool }
+    Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
+    KeyUp { key: ui.KeyIn }
+    Typed { text: str }
+    Undo, Redo, Delete, Duplicate, Save, Paste, Escape
+    ZoomFit, ZoomIn, ZoomOut
+    Reorder(retina.Order)
+    AddText, AddRect, AddEllipse, AddImage
+    Select(u64)
+    ToggleHidden(u64)
+    Scrub { knob: retina.Knob, value: f32, done: bool }
+    Paint(u32)
+    PaintHex(str)
+    PaintSecond(bool)
+    Gradient(bool)
+    Look(u64)
+    Font(str)
+    AlignText(u8)
+    ToggleHistory
+    ToggleLayers
+    ShowQuiet
+    ScrollFilm(f32)
+    Visit { fork: u64, version: str }
+    Fork
+    NameVersion(str)
+    Open(retina.Panel)
+    Export(retina.ExportAs)
+    Rename(str)
+    Home
+    New { w: f32, h: f32 }
+    OpenDesign(str)
+    Prompt(str)
+    KeyText(str)
+    SaveKey
+    ForgetKey
+    AskAi
+    PollAi
+    ClearToast(u64)
+}
+
+pub struct Recent { pub dir: str, pub title: str, pub head: str, pub touched_ms: u64 }
+
+/// A texture on the GPU for a version's thumbnail.
+pub struct Thumb { pub version: str, pub image: ui.ImageId, pub w: f32, pub h: f32 }
+
+/// A picture being changed by the AI provider: where its files are and what it will change.
+pub struct Job { pub dir: str, pub design: str, pub layer: u64, pub prompt: str }
+
+pub struct App {
+    pub root: str
+    pub recents: Vec<retina.Recent> = []
+    /// The open design; its `dir` is empty on the home screen.
+    pub repo: retina.Repo = retina.Repo.none()
+    pub doc: retina.Doc = retina.Doc.new(1080.0, 1080.0)
+    pub assets: retina.Assets
+    pub sel: u64 = 0
+    pub hover: u64 = 0
+    pub grab: retina.Grab = .None
+    /// The selected layer as it was when the drag began.
+    pub before: Option<retina.Layer> = .None
+    /// Text being typed on the canvas: the caret's byte offset.
+    pub caret: Option<u64> = .None
+    pub fresh_text: bool = false
+    /// Dragging moves the picture in its frame rather than the layer.
+    pub reframing: bool = false
+    pub space: bool = false
+    /// Which end of the gradient the swatches set.
+    pub second: bool = false
+    /// Points per artboard unit, and the artboard's corner in the window.
+    pub cam: retina.Camera = retina.Camera { scale: 1.0, ox: 0.0, oy: 0.0 }
+    pub fitted: bool = false
+    pub vw: f32 = 1280.0
+    pub vh: f32 = 800.0
+    pub guide_x: Option<f32> = .None
+    pub guide_y: Option<f32> = .None
+    pub history: bool = false
+    pub layers: bool = false
+    pub panel: retina.Panel = .None
+    pub toast: str = ""
+    pub toast_id: u64 = 0
+    pub prompt: str = ""
+    pub key_text: str = ""
+    pub key: str = ""
+    pub job: Option<retina.Job> = .None
+    /// The versions on the shown fork, newest first; refreshed on every change to the history.
+    pub line: Vec<str> = []
+    pub actions: Vec<str> = []
+    pub palette: Vec<u32> = []
+    pub thumbs: Vec<retina.Thumb> = []
+    /// How many of the newest versions are scrolled off the right of the history strip.
+    pub film: u64 = 0
+    pub film_slip: f32 = 0.0
+    pub show_quiet: bool = false
+    /// A hex colour half typed.
+    pub hex_text: str = ""
+    pub now_ms: u64 = 0
+    pub shot: ui.ImageId = ui.ImageId.none()
+    pub shot_x: f32 = 0.0
+    pub shot_y: f32 = 0.0
+    pub shot_w: f32 = 0.0
+    pub shot_h: f32 = 0.0
+}
+
+/// Complete colour treatments, each just a set of ordinary adjustments the person can then tune.
+pub struct Look { pub name: str, pub adjust: retina.Adjust }
+
+pub fn looks() -> Vec<retina.Look> {
+    [
+        retina.Look { name: "None", adjust: retina.Adjust {} },
+        retina.Look { name: "Crisp", adjust: retina.Adjust { exposure: 0.08, contrast: 0.35, saturation: 0.12, highlights: 0.0 - 0.15 } },
+        retina.Look { name: "Golden", adjust: retina.Adjust { exposure: 0.08, contrast: 0.15, warmth: 0.6, saturation: 0.1, shadows: 0.2, fade: 0.15 } },
+        retina.Look { name: "Coast", adjust: retina.Adjust { exposure: 0.12, warmth: 0.0 - 0.45, saturation: 0.0 - 0.1, shadows: 0.3, fade: 0.25 } },
+        retina.Look { name: "Matte", adjust: retina.Adjust { contrast: 0.0 - 0.1, saturation: 0.0 - 0.25, fade: 0.8, warmth: 0.1 } },
+        retina.Look { name: "Night", adjust: retina.Adjust { exposure: 0.0 - 0.3, contrast: 0.4, warmth: 0.0 - 0.3, tint: 0.2, vignette: 0.6 } },
+        retina.Look { name: "Mono", adjust: retina.Adjust { saturation: 0.0 - 1.0, contrast: 0.3 } },
+        retina.Look { name: "Silver", adjust: retina.Adjust { saturation: 0.0 - 1.0, fade: 0.5, shadows: 0.3, vignette: 0.3 } },
+    ]
+}
+
+pub fn App.editing(a: retina.App) -> bool { !a.repo.dir.is_empty() }
+
+pub fn App.can_undo(a: retina.App) -> bool { !a.line.is_empty() && a.repo.refs.head != a.line[a.line.len() - 1] }
+
+pub fn App.can_redo(a: retina.App) -> bool { !a.line.is_empty() && a.repo.refs.head != a.line[0] }
+
+pub fn App.film_fits(a: retina.App) -> u64 { std.num.max(((a.vw - 46.0) / retina.FILM_ITEM).to_u64(), 1) }
+
+/// Which entries of `line` the history strip shows.
+pub fn App.film_range(a: retina.App) -> (u64, u64) {
+    let from = std.num.min(a.film, a.line.len())
+    (from, std.num.min(from + a.film_fits(), a.line.len()))
+}
+
+pub fn App.has_thumb(a: retina.App, version: str) -> bool {
+    for t in a.thumbs { if t.version == version { return true } }
+    false
+}
+
+pub fn App.current(a: retina.App) -> Option<u64> { if a.sel == 0 { .None } else { a.doc.index_of(a.sel) } }
+
+pub fn App.say(mut a: retina.App, text: str, mut c: ui.Cmds<retina.Msg>) {
+    a.toast = text.clone()
+    a.toast_id += 1
+    c.after(std.time.millis(3200), .ClearToast(a.toast_id))
+}
+
+/// Saves the document as a version and refreshes what the history shows.
+pub fn App.commit(mut a: retina.App, action: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let failed = false
+    if a.editing() { try { let _ = a.repo.commit(a.doc, action)? } catch { _ => { failed = true } } }
+    if failed { a.say("Couldn't save this change. Check that the disk isn't full.", mut c) }
+    a.refresh_line()
+}
+
+pub fn App.refresh_line(mut a: retina.App) needs { std.sys.Fs } {
+    a.line = []
+    a.actions = []
+    if a.editing() {
+        let line: Vec<str> = a.repo.line(a.repo.refs.forks[a.repo.refs.on].tip, 200) ?? []
+        for h in line {
+            let name = match a.repo.mark_of(h) {
+                .Some(m) => m
+                .None => try { a.repo.version(h)?.action } catch { _ => "Version" }
+            }
+            a.actions.push(name)
+        }
+        a.line = line
+    }
+}
+
+/// Loads every picture `doc` uses that isn't in memory. Reports whether all of them were found.
+pub fn load_assets(mut assets: retina.Assets, dir: str, doc: retina.Doc) -> bool needs { std.sys.Fs } {
+    let all = true
+    for l in doc.layers {
+        if !(l.kind is .Image) || assets.picture(l.blob) is .Some(_) { continue }
+        try {
+            let img = retina.load_picture(retina.get_object(dir, l.blob)?)?
+            assets.pictures.push(retina.Picture.new(l.blob, move img))
+        } catch { _ => { all = false } }
+    }
+    all
+}
+
+/// Shows the version the history points at.
+priv fn show_head(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs } {
+    let next: Option<retina.Doc> = .None
+    let dir = a.repo.dir.clone()
+    try { next = .Some(a.repo.doc_at(a.repo.refs.head)?) } catch { _ => {} }
+    match move next {
+        .Some(d) => {
+            a.doc = move d
+            if !retina.load_assets(mut a.assets, dir, a.doc) { a.say("An image in this version is missing or damaged.", mut c) }
+            if a.doc.index_of(a.sel) is .None { a.sel = 0 }
+            a.caret = .None
+            a.reframing = false
+        }
+        .None => a.say("This version is damaged and can't be shown.", mut c)
+    }
+    a.refresh_line()
+    refresh_palette(mut a)
+}
+
+/// Colours drawn from the pictures on the page, so type and shapes can match them.
+pub fn refresh_palette(mut a: retina.App) {
+    let found: Vec<u32> = []
+    for l in a.doc.layers {
+        if l.kind is .Image && found.is_empty() {
+            if a.assets.picture(l.blob) is .Some(i) {
+                let last = a.assets.pictures[i].levels.len() - 1
+                found = retina.palette(a.assets.pictures[i].levels[std.num.min(last, 2)], 8)
+            }
+        }
+    }
+    a.palette = found
+}
+
+pub fn App.load_recents(mut a: retina.App) needs { std.sys.Fs } {
+    let found: Vec<retina.Recent> = []
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(a.root) ?? []
+    for e in entries {
+        let dir = "${a.root}/${e.name}"
+        try {
+            let r = retina.Repo.open(dir)?
+            found.push(retina.Recent { dir, title: r.refs.title, head: r.refs.head, touched_ms: r.refs.touched_ms })
+        } catch { _ => {} }
+    }
+    found.sort_by { x, y => y.touched_ms.cmp(x.touched_ms) }
+    a.recents = found
+}
+
+pub fn App.fit(mut a: retina.App) {
+    // Room for the bars above and below, and the history strip when it is open.
+    let top: f32 = 68.0
+    let bottom: f32 = if a.history { 216.0 } else { 88.0 }
+    let side: f32 = 288.0
+    let w = std.f32.max(a.vw - side * 2.0, a.vw * 0.35)
+    let h = std.f32.max(a.vh - top - bottom, 80.0)
+    let s = std.f32.min(w / a.doc.w, h / a.doc.h)
+    a.cam = retina.Camera { scale: s, ox: (a.vw - a.doc.w * s) * 0.5, oy: top + (h - a.doc.h * s) * 0.5 }
+    a.fitted = true
+}
+
+pub fn App.zoom_at(mut a: retina.App, x: f32, y: f32, factor: f32) {
+    let s = std.f32.clamp(a.cam.scale * factor, 0.03, 16.0)
+    let k = s / a.cam.scale
+    a.cam = retina.Camera { scale: s, ox: x - (x - a.cam.ox) * k, oy: y - (y - a.cam.oy) * k }
+    a.fitted = false
+}
+
+/// Keeps a text layer exactly as tall as its text, growing from its top edge even when turned.
+pub fn settle_text(mut l: retina.Layer, assets: retina.Assets) {
+    if !(l.kind is .Text) { return }
+    let .Some(f) = assets.face(l.font) else { return }
+    let h = retina.lay_out(assets.faces[f], l.text, l.size, l.w, l.leading, l.tracking, l.align).height
+    let d = (h - l.h) * 0.5
+    let (s, c) = std.f32.sin_cos(l.rot)
+    l.x -= d * s
+    l.y += d * c - d
+    l.h = h
+}
+
+/// The centre of a handle in the window. `hx`/`hy` of 0, 2 is the turning handle.
+pub fn handle_at(l: retina.Layer, cam: retina.Camera, hx: f32, hy: f32) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(l.rot)
+    let lx = hx * l.w * 0.5 * cam.scale
+    let ly = if hy > 1.0 { l.h * 0.5 * cam.scale + 26.0 } else { hy * l.h * 0.5 * cam.scale }
+    ((l.x + l.w * 0.5) * cam.scale + cam.ox + lx * c - ly * s, (l.y + l.h * 0.5) * cam.scale + cam.oy + lx * s + ly * c)
+}
+
+pub const HANDLES: [(f32, f32); 8] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, 0.0), (-1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
+
+/// Whether this layer shows the handle: text sets its own height, and small boxes drop the sides.
+pub fn has_handle(l: retina.Layer, cam: retina.Camera, i: u64) -> bool {
+    if i < 4 { return true }
+    if i < 6 { return l.h * cam.scale > 36.0 }
+    !(l.kind is .Text) && l.w * cam.scale > 36.0
+}
+
+/// Resizes from the grabbed side with the opposite side pinned, in the layer's own turned frame.
+pub fn resize(from: retina.Layer, hx: f32, hy: f32, px: f32, py: f32, free: bool) -> retina.Layer {
+    let (lx, ly) = from.to_local(px, py)
+    let w = if hx == 0.0 { from.w } else { std.f32.max(hx * lx + from.w * 0.5, 8.0) }
+    let h = if hy == 0.0 { from.h } else { std.f32.max(hy * ly + from.h * 0.5, 8.0) }
+    let l = from.clone()
+    if hx != 0.0 && hy != 0.0 && !free {
+        let k = std.f32.max(w / from.w, h / from.h)
+        w = from.w * k
+        h = from.h * k
+        if from.kind is .Text { l.size = from.size * k }
+    }
+    let (s, c) = std.f32.sin_cos(from.rot)
+    let mx = hx * (w - from.w) * 0.5
+    let my = hy * (h - from.h) * 0.5
+    l.x = from.x + from.w * 0.5 + mx * c - my * s - w * 0.5
+    l.y = from.y + from.h * 0.5 + mx * s + my * c - h * 0.5
+    l.w = w
+    l.h = h
+    l
+}
+
+priv fn snap(at: f32, size: f32, lines: Vec<f32>, reach: f32) -> (f32, Option<f32>) {
+    let best = reach
+    let out = (at, Option<f32>.None)
+    for g in lines {
+        for k in [0.0f32, 0.5, 1.0] {
+            let off = g - (at + size * k)
+            if std.f32.abs(off) < best {
+                best = std.f32.abs(off)
+                out = (at + off, .Some(g))
+            }
+        }
+    }
+    out
+}
+
+priv fn add_layer(mut a: retina.App, move l: retina.Layer, action: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    settle_text(mut l, a.assets)
+    a.sel = a.doc.add(move l)
+    a.reframing = false
+    a.commit(action, mut c)
+}
+
+/// Adds encoded image bytes as a layer, sized to sit comfortably on the page.
+pub fn App.place(mut a: retina.App, bytes: [u8], name: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if !a.editing() { return }
+    let dir = a.repo.dir.clone()
+    let read: Option<image.Image> = try retina.load_picture(bytes)
+    let .Some(img) = move read else {
+        a.say("That file isn't an image Retina can read. Try a PNG, JPEG, WebP or GIF.", mut c)
+        return
+    }
+    try {
+        let hash = retina.put_object(dir, bytes)?
+        let iw = img.w.to_f32()
+        let ih = img.h.to_f32()
+        if a.assets.picture(hash) is .None { a.assets.pictures.push(retina.Picture.new(hash, move img)) }
+        // The first picture on an empty page becomes its background; later ones float.
+        let first = a.doc.layers.is_empty()
+        let k = std.f32.min(a.doc.w * 0.62 / iw, a.doc.h * 0.62 / ih)
+        let w = if first { a.doc.w } else { iw * k }
+        let h = if first { a.doc.h } else { ih * k }
+        add_layer(mut a, retina.Layer { id: 0, kind: .Image, name: name.clone(), x: (a.doc.w - w) * 0.5, y: (a.doc.h - h) * 0.5, w, h, blob: hash }, "Added $name", mut c)
+        refresh_palette(mut a)
+    } catch {
+        _ => a.say("Couldn't save the image. Check that the disk isn't full.", mut c)
+    }
+}
+
+/// Ends typing. New text left empty disappears without a trace in the history.
+priv fn finish_text(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if a.caret is .None { return }
+    a.caret = .None
+    let .Some(i) = a.current() else { return }
+    if a.doc.layers[i].text.trim().is_empty() {
+        let _: Option<retina.Layer> = try a.doc.layers.remove(i)
+        a.sel = 0
+        if !a.fresh_text { a.commit("Deleted text", mut c) }
+    } else {
+        a.doc.layers[i].name = short_name(a.doc.layers[i].text)
+        a.commit(if a.fresh_text { "Added text" } else { "Edited text" }, mut c)
+    }
+    a.fresh_text = false
+}
+
+pub fn short_name(text: str) -> str {
+    let line = text.trim().replace("\n", " ")
+    if line.len() <= 24 { return line }
+    "${line[0..line.floor_char_boundary(23)]}…"
+}
+
+priv fn press(mut a: retina.App, x: f32, y: f32, clicks: u32, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let px = (x - a.cam.ox) / a.cam.scale
+    let py = (y - a.cam.oy) / a.cam.scale
+    a.panel = .None
+    if a.space { a.grab = .Pan { x, y }; return }
+    if a.current() is .Some(i) {
+        if a.caret is .Some(_) {
+            if a.doc.layers[i].contains(px, py, 4.0 / a.cam.scale) {
+                if a.assets.face(a.doc.layers[i].font) is .Some(f) {
+                    let (lx, ly) = a.doc.layers[i].to_local(px, py)
+                    let at = text_layout(a.doc.layers[i], a.assets.faces[f]).nearest(lx + a.doc.layers[i].w * 0.5, ly + a.doc.layers[i].h * 0.5)
+                    a.caret = .Some(at)
+                }
+                return
+            }
+            finish_text(mut a, mut c)
+        } else {
+            let l = a.doc.layers[i].clone()
+            let (tx, ty) = retina.handle_at(l, a.cam, 0.0, 2.0)
+            if near(x, y, tx, ty) {
+                let mx = (l.x + l.w * 0.5) * a.cam.scale + a.cam.ox
+                let my = (l.y + l.h * 0.5) * a.cam.scale + a.cam.oy
+                a.grab = .Turn { from: std.f32.atan2(y - my, x - mx), rot: l.rot }
+                a.before = .Some(l)
+                return
+            }
+            for h in 0..8u64 {
+                let (hx, hy) = retina.HANDLES[h]
+                let (qx, qy) = retina.handle_at(l, a.cam, hx, hy)
+                if retina.has_handle(l, a.cam, h) && near(x, y, qx, qy) {
+                    a.grab = .Resize { hx, hy }
+                    a.before = .Some(l)
+                    return
+                }
+            }
+        }
+    }
+    match a.doc.hit(px, py, 3.0 / a.cam.scale) {
+        .Some(id) => {
+            let already = id == a.sel
+            if !already { a.reframing = false }
+            a.sel = id
+            let .Some(i) = a.current() else { return }
+            let l = a.doc.layers[i].clone()
+            if clicks >= 2 && l.kind is .Text {
+                a.caret = .Some(l.text.len())
+                return
+            }
+            if clicks >= 2 && l.kind is .Image { a.reframing = !a.reframing }
+            // A picture filling the page is a backdrop: the first press only selects it, so
+            // reaching for something on top of it never knocks it out of place.
+            if !already && l.x <= 0.0 && l.y <= 0.0 && l.x + l.w >= a.doc.w && l.y + l.h >= a.doc.h { return }
+            a.grab = if a.reframing { .Reframe { x: px, y: py, px: l.pan_x, py: l.pan_y } } else { .Move { x: px, y: py, lx: l.x, ly: l.y } }
+            a.before = .Some(l)
+        }
+        .None => {
+            a.sel = 0
+            a.reframing = false
+            a.grab = .Pan { x, y }
+        }
+    }
+}
+
+pub fn text_layout(l: retina.Layer, f: retina.Face) -> retina.Layout { retina.lay_out(f, l.text, l.size, l.w, l.leading, l.tracking, l.align) }
+
+priv fn near(ax: f32, ay: f32, bx: f32, by: f32) -> bool { std.f32.abs(ax - bx) <= 9.0 && std.f32.abs(ay - by) <= 9.0 }
+
+priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
+    let px = (x - a.cam.ox) / a.cam.scale
+    let py = (y - a.cam.oy) / a.cam.scale
+    match a.grab {
+        .None => { a.hover = a.doc.hit(px, py, 0.0) ?? 0 }
+        .Pan { x: fx, y: fy } => {
+            a.cam.ox += x - fx
+            a.cam.oy += y - fy
+            a.fitted = false
+            a.grab = .Pan { x, y }
+        }
+        .Move { x: fx, y: fy, lx, ly } => {
+            let .Some(i) = a.current() else { return }
+            let dx = px - fx
+            let dy = py - fy
+            if shift { if std.f32.abs(dx) > std.f32.abs(dy) { dy = 0.0 } else { dx = 0.0 } }
+            let w = a.doc.layers[i].w
+            let h = a.doc.layers[i].h
+            let xs: Vec<f32> = [0.0, a.doc.w * 0.5, a.doc.w]
+            let ys: Vec<f32> = [0.0, a.doc.h * 0.5, a.doc.h]
+            for o in a.doc.layers {
+                if o.id == a.sel || o.hidden || o.rot != 0.0 { continue }
+                for k in [0.0f32, 0.5, 1.0] { xs.push(o.x + o.w * k); ys.push(o.y + o.h * k) }
+            }
+            let reach = 5.0 / a.cam.scale
+            let (nx, gx) = snap(lx + dx, w, xs, reach)
+            let (ny, gy) = snap(ly + dy, h, ys, reach)
+            a.doc.layers[i].x = nx
+            a.doc.layers[i].y = ny
+            a.guide_x = gx
+            a.guide_y = gy
+        }
+        .Resize { hx, hy } => {
+            let .Some(i) = a.current() else { return }
+            if a.before is .Some(from) {
+                let shape = from.kind is .Rect || from.kind is .Ellipse
+                let next = retina.resize(from, hx, hy, px, py, shape != shift)
+                settle_text(mut next, a.assets)
+                a.doc.layers[i] = move next
+            }
+        }
+        .Turn { from, rot } => {
+            let .Some(i) = a.current() else { return }
+            let mx = (a.doc.layers[i].x + a.doc.layers[i].w * 0.5) * a.cam.scale + a.cam.ox
+            let my = (a.doc.layers[i].y + a.doc.layers[i].h * 0.5) * a.cam.scale + a.cam.oy
+            let r = rot + std.f32.atan2(y - my, x - mx) - from
+            // Quarter turns pull; shift steps by fifteen degrees.
+            let step: f32 = if shift { 0.2617994 } else { 1.5707964 }
+            let square = std.f32.round(r / step) * step
+            if shift || std.f32.abs(r - square) < 0.05 { r = square }
+            a.doc.layers[i].rot = std.f32.rem_euclid(r + 3.1415927, 6.2831855) - 3.1415927
+        }
+        .Reframe { x: fx, y: fy, px: ox, py: oy } => {
+            let .Some(i) = a.current() else { return }
+            let (sx, sy) = slack(a.doc.layers[i], a.assets)
+            let (s, c) = std.f32.sin_cos(a.doc.layers[i].rot)
+            let dx = (px - fx) * c + (py - fy) * s
+            let dy = (py - fy) * c - (px - fx) * s
+            if sx > 0.0 { a.doc.layers[i].pan_x = std.f32.clamp(ox - dx / sx, 0.0 - 1.0, 1.0) }
+            if sy > 0.0 { a.doc.layers[i].pan_y = std.f32.clamp(oy - dy / sy, 0.0 - 1.0, 1.0) }
+        }
+    }
+}
+
+/// How far a picture can slide in its frame each way, in artboard units.
+priv fn slack(l: retina.Layer, assets: retina.Assets) -> (f32, f32) {
+    let .Some(p) = assets.picture(l.blob) else { return (0.0, 0.0) }
+    let iw = assets.pictures[p].levels[0].w.to_f32()
+    let ih = assets.pictures[p].levels[0].h.to_f32()
+    let k = std.f32.max(l.w / iw, l.h / ih) * l.zoom
+    ((iw * k - l.w) * 0.5, (ih * k - l.h) * 0.5)
+}
+
+priv fn release(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let grab = a.grab
+    a.grab = .None
+    a.guide_x = .None
+    a.guide_y = .None
+    let .Some(i) = a.current() else { return }
+    let changed = match a.before { .Some(b) => !(b == a.doc.layers[i]), .None => false }
+    a.before = .None
+    if !changed { return }
+    let name = a.doc.layers[i].name.clone()
+    match grab {
+        .Move { .. } => a.commit("Moved $name", mut c)
+        .Resize { .. } => a.commit("Resized $name", mut c)
+        .Turn { .. } => a.commit("Turned $name", mut c)
+        .Reframe { .. } => a.commit("Reframed $name", mut c)
+        _ => {}
+    }
+}
+
+/// Types at the caret, on the canvas itself.
+priv fn insert_text(mut a: retina.App, text: str) {
+    let .Some(i) = a.current() else { return }
+    let .Some(at) = a.caret else { return }
+    let old = a.doc.layers[i].text.clone()
+    let p = std.num.min(at, old.len())
+    a.doc.layers[i].text = "${old[0..p]}$text${old[p..]}"
+    a.caret = .Some(p + text.len())
+    settle_text(mut a.doc.layers[i], a.assets)
+}
+
+/// Keys while typing. `true` when the key was used.
+priv fn text_key(mut a: retina.App, key: ui.KeyIn, mut c: ui.Cmds<retina.Msg>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(at) = a.caret else { return false }
+    let .Some(i) = a.current() else { return false }
+    let old = a.doc.layers[i].text.clone()
+    let prev = if at == 0 { 0 } else { old.floor_char_boundary(at - 1) }
+    let next = if at >= old.len() { old.len() } else { at + std.text.decode_char(old, at).len }
+    match key {
+        .Escape => finish_text(mut a, mut c)
+        .Enter => insert_text(mut a, "\n")
+        .Left => { a.caret = .Some(prev) }
+        .Right => { a.caret = .Some(next) }
+        .Home => { a.caret = .Some(0) }
+        .End => { a.caret = .Some(old.len()) }
+        .Up | .Down => {
+            if a.assets.face(a.doc.layers[i].font) is .Some(f) {
+                let lay = text_layout(a.doc.layers[i], a.assets.faces[f])
+                let s = lay.stop(at)
+                let row = if key is .Up { s.line.to_f32() - 0.5 } else { s.line.to_f32() + 1.5 }
+                a.caret = .Some(lay.nearest(s.x, row * lay.line_h))
+            }
+        }
+        .Backspace => {
+            a.doc.layers[i].text = "${old[0..prev]}${old[at..]}"
+            a.caret = .Some(prev)
+            settle_text(mut a.doc.layers[i], a.assets)
+        }
+        .Delete => {
+            a.doc.layers[i].text = "${old[0..at]}${old[next..]}"
+            settle_text(mut a.doc.layers[i], a.assets)
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn knob_value(l: retina.Layer, k: retina.Knob) -> f32 {
+    match k {
+        .Opacity => l.opacity, .Radius => l.radius / std.f32.max(std.f32.min(l.w, l.h) * 0.5, 1.0), .Shadow => l.shadow
+        .Angle => l.fill.angle / 360.0, .Size => l.size, .Leading => l.leading, .Tracking => l.tracking, .Zoom => l.zoom
+        .Exposure => l.adjust.exposure, .Contrast => l.adjust.contrast, .Highlights => l.adjust.highlights
+        .Shadows => l.adjust.shadows, .Warmth => l.adjust.warmth, .Tint => l.adjust.tint
+        .Saturation => l.adjust.saturation, .Fade => l.adjust.fade, .Vignette => l.adjust.vignette
+    }
+}
+
+priv fn set_knob(mut l: retina.Layer, k: retina.Knob, v: f32) {
+    match k {
+        .Opacity => { l.opacity = v }
+        .Radius => { l.radius = v * std.f32.min(l.w, l.h) * 0.5 }
+        .Shadow => { l.shadow = v }
+        .Angle => { l.fill.angle = std.f32.round(v * 72.0) * 5.0 }
+        .Size => { l.size = std.f32.round(v) }
+        .Leading => { l.leading = v }
+        .Tracking => { l.tracking = v }
+        .Zoom => { l.zoom = v }
+        .Exposure => { l.adjust.exposure = v }
+        .Contrast => { l.adjust.contrast = v }
+        .Highlights => { l.adjust.highlights = v }
+        .Shadows => { l.adjust.shadows = v }
+        .Warmth => { l.adjust.warmth = v }
+        .Tint => { l.adjust.tint = v }
+        .Saturation => { l.adjust.saturation = v }
+        .Fade => { l.adjust.fade = v }
+        .Vignette => { l.adjust.vignette = v }
+    }
+}
+
+pub fn knob_name(k: retina.Knob) -> str {
+    match k {
+        .Opacity => "Opacity", .Radius => "Corners", .Shadow => "Shadow", .Angle => "Angle", .Size => "Size"
+        .Leading => "Line height", .Tracking => "Spacing", .Zoom => "Zoom", .Exposure => "Exposure"
+        .Contrast => "Contrast", .Highlights => "Highlights", .Shadows => "Shadows", .Warmth => "Warmth"
+        .Tint => "Tint", .Saturation => "Saturation", .Fade => "Fade", .Vignette => "Vignette"
+    }
+}
+
+/// The fill the swatches change: the selected layer's, or the page's when nothing is selected.
+pub fn App.fill(a: retina.App) -> retina.Fill {
+    match a.current() { .Some(i) => a.doc.layers[i].fill, .None => a.doc.bg }
+}
+
+priv fn set_fill(mut a: retina.App, f: retina.Fill, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if a.current() is .Some(i) {
+        a.doc.layers[i].fill = f
+        // Colour picked while typing belongs to the same edit.
+        if a.caret is .None { a.commit("Colored ${a.doc.layers[i].name}", mut c) }
+    } else {
+        a.doc.bg = f
+        a.commit("Colored the page", mut c)
+    }
+}
+
+pub fn parse_hex(s: str) -> Option<u32> {
+    let t = if s.starts_with("#") { s[1..] } else { s[0..] }
+    if t.len() != 6 { return .None }
+    let v: u32 = 0
+    for i in 0..6u64 {
+        let ch = t.byte(i)
+        let d = if ch >= '0' && ch <= '9' { ch - '0' } else if ch >= 'a' && ch <= 'f' { ch - 'a' + 10 } else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+pub fn hex(c: u32) -> str {
+    let digits = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('#')
+    for s in [20u32, 16, 12, 8, 4, 0] { out.push_byte(digits[((c >> s) & 15).to_u64()]) }
+    out.to_str() ?? ""
+}
+
+/// The node that takes canvas input, for focus.
+pub fn stage_id() -> ui.Id { ui.key("root").child("stage") }
+
+pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>) -> ui.Cmds<retina.Msg>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, ui.desktop.Host, ui.desktop.CredentialHost } {
+    // Buttons hand the keyboard back to the canvas, so typing and shortcuts carry on.
+    let hand_back = match m {
+        .Undo | .Redo | .Delete | .Duplicate | .Reorder(_) | .AddRect | .AddEllipse | .AddImage | .ToggleHidden(_) | .Paint(_) | .PaintSecond(_)
+        | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi => true
+        .Scrub { knob: _, value: _, done } => done
+        _ => false
+    }
+    match move m {
+        .Press { x, y, clicks, shift } => { let _ = shift; press(mut a, x, y, clicks, mut c) }
+        .Hover { x, y, shift } => drag(mut a, x, y, shift)
+        .Release => release(mut a, mut c)
+        .Wheel { x, y, dx, dy, zoom } => {
+            if zoom {
+                a.zoom_at(x, y, std.f32.exp(0.0 - dy * 0.006))
+            } else {
+                a.cam.ox -= dx
+                a.cam.oy -= dy
+                a.fitted = false
+            }
+        }
+        .Typed { text } => { if a.caret is .Some(_) { insert_text(mut a, text) } }
+        .Key { key, mods, repeat } => stage_key(mut a, key, mods, repeat, mut c)
+        .KeyUp { key } => { if key is .Space { a.space = false } }
+        .Undo => {
+            if a.caret is .Some(_) { finish_text(mut a, mut c) }
+            let moved = false
+            if a.editing() { try { moved = a.repo.undo()? } catch { _ => {} } }
+            if moved { show_head(mut a, mut c) }
+        }
+        .Redo => {
+            let moved = false
+            if a.editing() { try { moved = a.repo.redo()? } catch { _ => {} } }
+            if moved { show_head(mut a, mut c) }
+        }
+        .Delete => {
+            if a.caret is .None && a.current() is .Some(i) {
+                let name = a.doc.layers[i].name.clone()
+                let _: Option<retina.Layer> = try a.doc.layers.remove(i)
+                a.sel = 0
+                a.commit("Deleted $name", mut c)
+                refresh_palette(mut a)
+            }
+        }
+        .Duplicate => {
+            if a.current() is .Some(i) {
+                let l = a.doc.layers[i].clone()
+                let off = 24.0 / a.cam.scale
+                l.x += off
+                l.y += off
+                let what = "Duplicated ${l.name}"
+                add_layer(mut a, l, what, mut c)
+            }
+        }
+        .Reorder(dir) => {
+            if a.current() is .Some(i) {
+                let to = if dir is .Up { i + 1 } else if i > 0 { i - 1 } else { 0 }
+                if to < a.doc.layers.len() && to != i {
+                    a.doc.reorder(i, to)
+                    let name = a.doc.layers[to].name.clone()
+                    a.commit(if dir is .Up { "Raised $name" } else { "Lowered $name" }, mut c)
+                }
+            }
+        }
+        .Escape => {
+            if a.caret is .Some(_) { finish_text(mut a, mut c) }
+            else if !(a.panel is .None) { a.panel = .None }
+            else if a.reframing { a.reframing = false }
+            else { a.sel = 0 }
+        }
+        .ZoomFit => a.fit()
+        .ZoomIn => a.zoom_at(a.vw * 0.5, a.vh * 0.5, 1.25)
+        .ZoomOut => a.zoom_at(a.vw * 0.5, a.vh * 0.5, 0.8)
+        .AddText => {
+            finish_text(mut a, mut c)
+            let size = std.f32.round(std.f32.min(a.doc.w, a.doc.h) * 0.1)
+            let w = a.doc.w * 0.8
+            let l = retina.Layer { id: 0, kind: .Text, name: "Text", x: (a.doc.w - w) * 0.5, y: a.doc.h * 0.5 - size * 0.55, w, h: size, size, align: 1, fill: retina.Fill { a: ink_on_page(a) } }
+            settle_text(mut l, a.assets)
+            a.sel = a.doc.add(move l)
+            a.caret = .Some(0)
+            a.fresh_text = true
+            c.focus(stage_id())
+        }
+        .AddRect => {
+            finish_text(mut a, mut c)
+            let s = std.f32.round(std.f32.min(a.doc.w, a.doc.h) * 0.4)
+            add_layer(mut a, retina.Layer { id: 0, kind: .Rect, name: "Rectangle", x: (a.doc.w - s) * 0.5, y: (a.doc.h - s) * 0.5, w: s, h: s, fill: retina.Fill { a: 0x0a6cff, b: 0x7fd1ff } }, "Added a rectangle", mut c)
+        }
+        .AddEllipse => {
+            finish_text(mut a, mut c)
+            let s = std.f32.round(std.f32.min(a.doc.w, a.doc.h) * 0.4)
+            add_layer(mut a, retina.Layer { id: 0, kind: .Ellipse, name: "Ellipse", x: (a.doc.w - s) * 0.5, y: (a.doc.h - s) * 0.5, w: s, h: s, fill: retina.Fill { a: 0xff7a45, b: 0xffd166 } }, "Added an ellipse", mut c)
+        }
+        .AddImage => {
+            finish_text(mut a, mut c)
+            let picked: Vec<str> = []
+            try {
+                let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Add images"), prompt: .Some("Add"), allows_multiple: true, allowed_extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] })?
+                if move got is .Some(v) { picked = move v }
+            } catch { _ => a.say("There's no file picker on this system. Start Retina with an image path to add it.", mut c) }
+            for path in picked { a.place_file(path, mut c) }
+        }
+        .Paste => {
+            if a.caret is .None {
+                try {
+                    let files = ui.desktop.clipboard_read_files()?
+                    if files.is_empty() {
+                        if ui.desktop.clipboard_read_png()? is .Some(png) { a.place(png, "Pasted image", mut c) }
+                    }
+                    for path in files { a.place_file(path, mut c) }
+                } catch { _ => a.say("Pasting images isn't available on this system.", mut c) }
+            }
+        }
+        .Select(id) => {
+            finish_text(mut a, mut c)
+            a.sel = id
+            a.reframing = false
+            c.focus(stage_id())
+        }
+        .ToggleHidden(id) => {
+            if a.doc.index_of(id) is .Some(i) {
+                a.doc.layers[i].hidden = !a.doc.layers[i].hidden
+                let name = a.doc.layers[i].name.clone()
+                a.commit(if a.doc.layers[i].hidden { "Hid $name" } else { "Showed $name" }, mut c)
+            }
+        }
+        .Scrub { knob, value, done } => {
+            if a.current() is .Some(i) {
+                set_knob(mut a.doc.layers[i], knob, value)
+                settle_text(mut a.doc.layers[i], a.assets)
+                if done && a.caret is .None { a.commit(knob_name(knob), mut c) }
+            }
+        }
+        .Paint(col) => {
+            let f = a.fill()
+            if a.second && f.gradient { f.b = col } else { f.a = col }
+            set_fill(mut a, f, mut c)
+        }
+        .PaintHex(s) => {
+            a.hex_text = s.clone()
+            if parse_hex(s) is .Some(col) {
+                a.hex_text = ""
+                let f = a.fill()
+                if a.second && f.gradient { f.b = col } else { f.a = col }
+                set_fill(mut a, f, mut c)
+            }
+        }
+        .PaintSecond(on) => { a.second = on }
+        .Gradient(on) => {
+            let f = a.fill()
+            f.gradient = on
+            a.second = false
+            set_fill(mut a, f, mut c)
+        }
+        .Look(n) => {
+            if a.current() is .Some(i) {
+                let all = retina.looks()
+                a.doc.layers[i].adjust = all[n].adjust
+                a.commit(if n == 0 { "Removed look" } else { "${all[n].name} look" }, mut c)
+            }
+        }
+        .Font(name) => {
+            if a.current() is .Some(i) {
+                a.doc.layers[i].font = name.clone()
+                settle_text(mut a.doc.layers[i], a.assets)
+                if a.caret is .None { a.commit("Set in $name", mut c) }
+            }
+        }
+        .AlignText(n) => {
+            if a.current() is .Some(i) {
+                a.doc.layers[i].align = n
+                if a.caret is .None { a.commit("Aligned ${a.doc.layers[i].name}", mut c) }
+            }
+        }
+        .ToggleHistory => {
+            a.history = !a.history
+            if a.fitted { a.fit() }
+        }
+        .ShowQuiet => { a.show_quiet = !a.show_quiet }
+        .ScrollFilm(d) => {
+            a.film_slip -= d
+            let n = std.f32.round(a.film_slip / retina.FILM_ITEM)
+            a.film_slip -= n * retina.FILM_ITEM
+            let most = if a.line.len() > a.film_fits() { a.line.len() - a.film_fits() } else { 0 }
+            a.film = std.num.clamp(a.film.to_i64() + n.to_i64(), 0, most.to_i64()).to_u64()
+        }
+        .ToggleLayers => { a.layers = !a.layers }
+        .Visit { fork, version } => {
+            finish_text(mut a, mut c)
+            try { a.repo.visit(fork, version)? } catch { _ => {} }
+            show_head(mut a, mut c)
+        }
+        .Fork => {
+            finish_text(mut a, mut c)
+            let name = ""
+            let n: u64 = 0
+            for f in a.repo.refs.forks { if !f.quiet { n += 1 } }
+            name = "Fork $n"
+            try { a.repo.fork(name)? } catch { _ => { name = "" } }
+            a.refresh_line()
+            if name.is_empty() { a.say("Couldn't start a fork. Check that the disk isn't full.", mut c) } else { a.say("Now working on $name. The original is untouched.", mut c) }
+        }
+        .NameVersion(name) => {
+            let head = a.repo.refs.head.clone()
+            try { a.repo.mark(head, name)? } catch { _ => {} }
+            a.refresh_line()
+        }
+        .Open(p) => { a.panel = if a.panel == p { .None } else { p } }
+        .Export(how) => { a.panel = .None; a.export(how, mut c) }
+        .Save => a.say("Everything is already saved. Name this version in History to find it later.", mut c)
+        .Rename(t) => { try { a.repo.rename(t)? } catch { _ => {} } }
+        .Home => {
+            finish_text(mut a, mut c)
+            a.repo = retina.Repo.none()
+            a.sel = 0
+            a.panel = .None
+            a.assets.pictures = []
+            a.load_recents()
+            a.now_ms = now_ms()
+        }
+        .New { w, h } => {
+            let doc = retina.Doc.new(w, h)
+            let dir = "${a.root}/${std.sys.Clock.wall().ns.to_u64() / 1000}"
+            try {
+                a.repo = retina.Repo.create(dir, "Untitled", doc)?
+                a.open_editor(mut c)
+            } catch { _ => a.say("Couldn't create a design in ${a.root}.", mut c) }
+        }
+        .OpenDesign(dir) => {
+            try {
+                a.repo = retina.Repo.open(dir)?
+                a.open_editor(mut c)
+            } catch { _ => a.say("That design is damaged and can't be opened.", mut c) }
+        }
+        .Prompt(t) => { a.prompt = t }
+        .KeyText(t) => { a.key_text = t }
+        .SaveKey => a.save_key(mut c)
+        .ForgetKey => a.forget_key(mut c)
+        .AskAi => a.ask_ai(mut c)
+        .PollAi => a.poll_ai(mut c)
+        .ClearToast(id) => { if id == a.toast_id { a.toast = "" } }
+    }
+    if hand_back && a.editing() { c.focus(stage_id()) }
+    move c
+}
+
+/// White or near-black, whichever reads better on the page.
+priv fn ink_on_page(a: retina.App) -> u32 {
+    let dark = false
+    for l in a.doc.layers { if l.kind is .Image && l.w >= a.doc.w && l.h >= a.doc.h { dark = true } }
+    let c = a.doc.bg.a
+    let luma = ((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255)
+    if dark || luma < 1100 { 0xffffff } else { 0x14161a }
+}
+
+pub fn App.open_editor(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs } {
+    a.sel = 0
+    a.assets.pictures = []
+    show_head(mut a, mut c)
+    a.fit()
+    c.focus(stage_id())
+}
+
+pub fn App.place_file(mut a: retina.App, path: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
+    if bytes.is_empty() { a.say("Couldn't read $path.", mut c); return }
+    let name = path
+    let cut: Option<u64> = try path.rfind("/")
+    if cut is .Some(n) { name = path[n + 1..] }
+    a.place(bytes, short_name(name), mut c)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000000 }
+
+priv fn stage_key(mut a: retina.App, key: ui.KeyIn, mods: ui.Mods, repeat: bool, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if a.caret is .Some(_) {
+        let _ = text_key(mut a, key, mut c)
+        return
+    }
+    let step: f32 = if mods.shift { 10.0 } else { 1.0 }
+    let (dx, dy) = match key {
+        .Left => (0.0 - step, 0.0f32)
+        .Right => (step, 0.0f32)
+        .Up => (0.0f32, 0.0 - step)
+        .Down => (0.0f32, step)
+        .Space => { a.space = true; return }
+        .Backspace | .Delete => { c.send(.Delete); return }
+        .Escape => { c.send(.Escape); return }
+        .Enter => {
+            if a.current() is .Some(i) && a.doc.layers[i].kind is .Text { a.caret = .Some(a.doc.layers[i].text.len()) }
+            return
+        }
+        .Char { ch } => {
+            if mods.cmd || mods.ctrl || repeat { return }
+            match ch {
+                't' => c.send(.AddText), 'r' => c.send(.AddRect), 'o' => c.send(.AddEllipse)
+                'i' => c.send(.AddImage), 'h' => c.send(.ToggleHistory), 'l' => c.send(.ToggleLayers)
+                _ => {}
+            }
+            return
+        }
+        _ => return
+    }
+    if a.current() is .Some(i) {
+        a.doc.layers[i].x += dx
+        a.doc.layers[i].y += dy
+        a.commit("Nudged ${a.doc.layers[i].name}", mut c)
+    }
+}

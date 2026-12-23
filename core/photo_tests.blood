@@ -1,0 +1,27 @@
+namespace retina
+
+/// A 2x1 picture: red, then green.
+priv fn pair() -> image.Image { image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] } }
+
+test "every EXIF orientation puts the pixels where a viewer would" {
+    // For 6 the camera was turned so its left edge is the picture's top.
+    let six = retina.upright(pair(), 6)
+    assert six.w == 1 && six.h == 2 && six.pixels[0] == 255 && six.pixels[5] == 255
+    let eight = retina.upright(pair(), 8)
+    assert eight.w == 1 && eight.h == 2 && eight.pixels[1] == 255 && eight.pixels[4] == 255
+    let three = retina.upright(pair(), 3)
+    assert three.w == 2 && three.pixels[1] == 255 && three.pixels[4] == 255
+}
+
+test "orientation is read from both byte orders" {
+    let big: Vec<u8> = b"\xff\xd8\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00"
+    assert retina.orientation(big) == 6
+    let little: Vec<u8> = b"\xff\xd8\xff\xe1\x00\x22Exif\x00\x00II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x08\x00\x00\x00\x00\x00"
+    assert retina.orientation(little) == 8
+    assert retina.orientation(b"\xff\xd8\xff\xe1") == 1
+}
+
+test "a palette finds the colours that are there" {
+    let img = image.Image { w: 3, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255] }
+    assert retina.palette(img, 5) == [0xff0000u32, 0x00ff00]
+}

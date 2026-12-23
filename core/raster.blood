@@ -1,0 +1,122 @@
+/// Exact-area antialiased path filling: each edge adds signed coverage to the cells it crosses,
+/// and a running sum along the row turns that into the fill.
+namespace retina
+
+/// An 8-bit coverage mask placed at `x`, `y` in device pixels.
+pub struct Mask {
+    pub x: i64
+    pub y: i64
+    pub w: u64
+    pub h: u64
+    pub px: Vec<u8>
+}
+
+pub struct Raster {
+    priv w: u64
+    priv h: u64
+    priv stride: u64
+    priv acc: Vec<f32>
+}
+
+pub fn Raster.new(w: u64, h: u64) -> retina.Raster {
+    let stride = w + 2
+    let acc: Vec<f32> = Vec.with_capacity(stride * h)
+    for _i in 0..stride * h { acc.push(0.0) }
+    retina.Raster { w, h, stride, acc }
+}
+
+pub fn Raster.line(mut r: retina.Raster, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by || r.w == 0 || r.h == 0 { return }
+    let down = ay < by
+    let dir: f32 = if down { 1.0 } else { -1.0 }
+    let x0 = if down { ax } else { bx }
+    let y0 = if down { ay } else { by }
+    let x1 = if down { bx } else { ax }
+    let y1 = if down { by } else { ay }
+    let hf = r.h.to_f32()
+    if y1 <= 0.0 || y0 >= hf { return }
+    let dxdy = (x1 - x0) / (y1 - y0)
+    let x = if y0 < 0.0 { x0 - y0 * dxdy } else { x0 }
+    let first = std.f32.max(y0, 0.0).to_u64()
+    let last = std.f32.min(std.f32.ceil(y1), hf).to_u64()
+    let wf = r.w.to_f32()
+    for row in first..last {
+        let yf = row.to_f32()
+        let dy = std.f32.min(yf + 1.0, y1) - std.f32.max(yf, y0)
+        let xn = x + dxdy * dy
+        let d = dy * dir
+        let lo = std.f32.min(x, xn)
+        let hi = std.f32.max(x, xn)
+        x = xn
+        // What lies left of the mask still turns on the whole row; what lies right of it does nothing.
+        if lo >= wf { continue }
+        if lo < 0.0 {
+            if hi <= 0.0 { r.acc[row * r.stride] += d; continue }
+            let outside = (0.0 - lo) / (hi - lo)
+            r.acc[row * r.stride] += d * outside
+            d *= 1.0 - outside
+            lo = 0.0
+        }
+        if hi > wf {
+            d *= (wf - lo) / (hi - lo)
+            hi = wf
+        }
+        let lf = std.f32.floor(lo)
+        let hc = std.f32.ceil(hi)
+        let li = row * r.stride + lf.to_u64()
+        let hi_i = row * r.stride + hc.to_u64()
+        if hi_i <= li + 1 {
+            let mid = 0.5 * (lo + hi) - lf
+            r.acc[li] += d - d * mid
+            r.acc[li + 1] += d * mid
+        } else {
+            let s = 1.0 / (hi - lo)
+            let f0 = lo - lf
+            let a0 = 0.5 * s * (1.0 - f0) * (1.0 - f0)
+            let f1 = hi - hc + 1.0
+            let am = 0.5 * s * f1 * f1
+            r.acc[li] += d * a0
+            if hi_i == li + 2 {
+                r.acc[li + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - f0)
+                r.acc[li + 1] += d * (a1 - a0)
+                for i in li + 2..hi_i - 1 { r.acc[i] += d * s }
+                let a2 = a1 + (hi_i - li - 3).to_f32() * s
+                r.acc[hi_i - 1] += d * (1.0 - a2 - am)
+            }
+            r.acc[hi_i] += d * am
+        }
+    }
+}
+
+/// A quadratic curve, split finely enough that no chord strays a visible distance from it.
+pub fn Raster.quad(mut r: retina.Raster, ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32) {
+    let ddx = ax - 2.0 * cx + bx
+    let ddy = ay - 2.0 * cy + by
+    let bend = std.f32.sqrt(std.f32.sqrt(ddx * ddx + ddy * ddy))
+    let n = std.f32.clamp(std.f32.ceil(bend * 1.2), 1.0, 48.0).to_u64()
+    let px = ax
+    let py = ay
+    for i in 1..=n {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        let x = u * u * ax + 2.0 * u * t * cx + t * t * bx
+        let y = u * u * ay + 2.0 * u * t * cy + t * t * by
+        r.line(px, py, x, y)
+        px = x
+        py = y
+    }
+}
+
+pub fn Raster.finish(r: retina.Raster, x: i64, y: i64) -> retina.Mask {
+    let px: Vec<u8> = Vec.with_capacity(r.w * r.h)
+    for row in 0..r.h {
+        let sum: f32 = 0.0
+        for col in 0..r.w {
+            sum += r.acc[row * r.stride + col]
+            px.push((std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    retina.Mask { x, y, w: r.w, h: r.h, px }
+}

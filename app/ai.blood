@@ -1,0 +1,180 @@
+/// Optional picture changes by an AI provider, with the person's own key.
+///
+/// Nothing here runs until they save a key and press Create. The request goes through the system's
+/// `curl` in the background, so the window never waits on the network. The key is kept in the
+/// Keychain and reaches `curl` on a pipe: never in its arguments and never in a file.
+namespace retina
+
+const SERVICE: str = "retina.ai"
+const ACCOUNT: str = "api-key"
+const LARGEST: u64 = 2048
+
+@derive(std.Json)
+struct Asked { model: str, prompt: str, size: str }
+@derive(std.Json)
+struct Got { b64_json: str = "" }
+@derive(std.Json)
+struct Trouble { message: str = "" }
+@derive(std.Json)
+struct Answer { data: Vec<retina.Got> = [], error: Option<retina.Trouble> = .None }
+
+/// Reads its secret from the environment rather than its arguments, which other programs can see.
+/// `done` appears only once the answer is complete.
+const SCRIPT: str = "cd \"$1\" || exit 1
+if [ -f in.png ]; then
+  set -- \"$2/images/edits\" --form-string \"model=$3\" -F 'prompt=<prompt.txt' -F 'image=@in.png;type=image/png'
+else
+  set -- \"$2/images/generations\" -H 'Content-Type: application/json' --data-binary @ask.json
+fi
+(printf 'header = \"Authorization: Bearer %s\"\\n' \"$$RETINA_KEY\" | curl -sS --max-time 300 --proto '=https,http' -K - -o answer.json \"$@\" 2>error.txt
+echo $? >code.tmp; mv code.tmp done) >/dev/null 2>&1 </dev/null &"
+
+pub fn load_key() -> str needs { std.sys.Env, ui.desktop.CredentialHost } {
+    if std.sys.Env.var("RETINA_AI_KEY") is .Some(k) { return k }
+    try { std.text.from_utf8(ui.desktop.CredentialHost.get(SERVICE, ACCOUNT)?)? } catch { _ => "" }
+}
+
+/// Keys are plain tokens. Anything else could change the meaning of the line that carries it.
+pub fn key_ok(k: str) -> bool {
+    if k.len() < 8 || k.len() > 512 { return false }
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+pub fn App.save_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.desktop.CredentialHost } {
+    let k = a.key_text.trim()
+    if !key_ok(k) { a.say("That doesn't look like an API key.", mut c); return }
+    a.key = k
+    a.key_text = ""
+    try { ui.desktop.CredentialHost.set(SERVICE, ACCOUNT, std.bytes.of_str(a.key))? } catch {
+        _ => a.say("There's no Keychain here, so the key lasts until you quit.", mut c)
+    }
+}
+
+pub fn App.forget_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.desktop.CredentialHost } {
+    a.key = ""
+    try { ui.desktop.CredentialHost.delete(SERVICE, ACCOUNT)? } catch { _ => {} }
+    a.say("Key removed. Retina is fully offline again.", mut c)
+}
+
+/// The selected picture, if that is what the request will change.
+pub fn App.ai_target(a: retina.App) -> Option<u64> {
+    let .Some(i) = a.current() else { return .None }
+    if a.doc.layers[i].kind is .Image { .Some(i) } else { .None }
+}
+
+pub fn App.ask_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if a.prompt.trim().is_empty() || a.key.is_empty() || a.job is .Some(_) { return }
+    let dir = "${a.root}/.ai-${std.sys.Clock.wall().ns.to_u64() / 1000}"
+    let base = std.sys.Env.var("RETINA_AI_URL") ?? "https://api.openai.com/v1"
+    let model = std.sys.Env.var("RETINA_AI_MODEL") ?? "gpt-image-1"
+    let layer: u64 = 0
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        match a.ai_target() {
+            .Some(i) => {
+                layer = a.doc.layers[i].id
+                if a.assets.picture(a.doc.layers[i].blob) is .Some(p) {
+                    // The first size that fits; sending more only costs upload time.
+                    let n: u64 = 0
+                    while n + 1 < a.assets.pictures[p].levels.len() && std.num.max(a.assets.pictures[p].levels[n].w, a.assets.pictures[p].levels[n].h).to_u64() > LARGEST { n += 1 }
+                    std.sys.Fs.write("$dir/in.png", image.png_encode(a.assets.pictures[p].levels[n])?)?
+                }
+                std.sys.write_text("$dir/prompt.txt", a.prompt)?
+            }
+            .None => {
+                let r = a.doc.w / a.doc.h
+                let size = if r > 1.2 { "1536x1024" } else if r < 0.83 { "1024x1536" } else { "1024x1024" }
+                std.sys.write_text("$dir/ask.json", std.json.encode(Asked { model: model.clone(), prompt: a.prompt.clone(), size }))?
+            }
+        }
+        let cmd = std.sys.command("/bin/sh")
+        for x in ["-c", SCRIPT, "retina-ai", dir.clone(), base, model] { cmd.args.push(x.clone()) }
+        let env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/local/bin", "RETINA_KEY=${a.key}"]
+        for n in ["HOME", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "CURL_CA_BUNDLE"] {
+            if std.sys.Env.var(n) is .Some(v) { env.push("$n=$v") }
+        }
+        cmd.env = .Some(env)
+        let _ = std.sys.Process.run(cmd)?
+        a.job = .Some(retina.Job { dir, design: a.repo.dir.clone(), layer, prompt: a.prompt.trim() })
+        a.panel = .None
+        c.after(std.time.millis(400), .PollAi)
+    } catch { _ => a.say("Couldn't start the request.", mut c) }
+}
+
+pub fn App.poll_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(job) = a.job.clone() else { return }
+    if !(std.sys.Fs.exists("${job.dir}/done") ?? false) {
+        c.after(std.time.millis(400), .PollAi)
+        return
+    }
+    a.job = .None
+    let raw: str = std.sys.Fs.read_text("${job.dir}/answer.json") ?? ""
+    let _: Option<()> = try std.sys.Fs.remove_tree(job.dir)
+    if raw.is_empty() { a.say("Couldn't reach the AI provider. Your design is unchanged.", mut c); return }
+    try {
+        let ans = std.json.decode<retina.Answer>(raw)?
+        if ans.error is .Some(e) { a.say("The AI provider said: ${e.message}", mut c); return }
+        if ans.data.is_empty() { a.say("The AI provider sent no image back.", mut c); return }
+        let bytes = std.enc.base64_decode_vec_with(ans.data[0].b64_json, .Standard, .Strict)?
+        if a.repo.dir == job.design {
+            finish_job(mut a, job, bytes, mut c)?
+        } else {
+            // They moved on while it ran: add the result to the design that asked for it.
+            let img = retina.load_picture(bytes)?
+            let repo = retina.Repo.open(job.design)?
+            let doc = repo.doc_at(repo.refs.head)?
+            let hash = retina.put_object(job.design, bytes)?
+            place_result(mut doc, job, hash, img.w.to_f32(), img.h.to_f32())
+            let _ = repo.commit(doc, "AI: ${retina.short_name(job.prompt)}")?
+            if !a.editing() { a.load_recents() }
+            a.say("The AI image is ready in ${repo.refs.title}.", mut c)
+        }
+    } catch { _ => a.say("The AI provider's answer wasn't an image. Your design is unchanged.", mut c) }
+}
+
+priv fn finish_job(mut a: retina.App, job: retina.Job, bytes: [u8], mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock }
+    fails { image.Error, std.sys.IoError } {
+    let img = retina.load_picture(bytes)?
+    let hash = retina.put_object(job.design, bytes)?
+    let w = img.w.to_f32()
+    let h = img.h.to_f32()
+    if a.assets.picture(hash) is .None { a.assets.pictures.push(retina.Picture.new(hash, move img)) }
+    place_result(mut a.doc, job, hash, w, h)
+    a.commit("AI: ${retina.short_name(job.prompt)}", mut c)
+    retina.refresh_palette(mut a)
+}
+
+/// Swaps the picture in its frame, or adds a new layer when there was none to change.
+priv fn place_result(mut d: retina.Doc, job: retina.Job, hash: str, iw: f32, ih: f32) {
+    if d.index_of(job.layer) is .Some(i) { d.layers[i].blob = hash.clone(); return }
+    let first = d.layers.is_empty()
+    let k = std.f32.min(d.w * 0.7 / iw, d.h * 0.7 / ih)
+    let w = if first { d.w } else { iw * k }
+    let h = if first { d.h } else { ih * k }
+    let _ = d.add(retina.Layer { id: 0, kind: .Image, name: retina.short_name(job.prompt), x: (d.w - w) * 0.5, y: (d.h - h) * 0.5, w, h, blob: hash.clone() })
+}
+
+pub fn App.export(mut a: retina.App, how: retina.ExportAs, mut c: ui.Cmds<retina.Msg>)
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, ui.desktop.Host } {
+    let ext = if how is .Jpeg { "jpg" } else { "png" }
+    let base = a.repo.refs.title.replace("/", "-").replace(":", "-")
+    let name = "$base.$ext"
+    let path = ""
+    try {
+        match ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export"), default_name: .Some(name.clone()), allowed_extensions: [ext] })? {
+            .Some(p) => { path = p }
+            .None => return
+        }
+    } catch { _ => { path = "${std.sys.Env.var("HOME") ?? "."}/$name" } }
+    let img = retina.render_page(a.doc, a.assets, if how is .Png2x { 2.0 } else { 1.0 })
+    try {
+        let bytes = if how is .Jpeg { image.jpeg_encode(img, 92)? } else { image.png_encode(img)? }
+        std.sys.Fs.write_atomic(path, bytes)?
+        a.say("Exported to $path", mut c)
+    } catch { _ => a.say("Couldn't write $path.", mut c) }
+}

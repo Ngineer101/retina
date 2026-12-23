@@ -1,0 +1,349 @@
+/// A small TrueType reader: character map, metrics, `glyf` outlines and `GPOS` pair kerning.
+/// Every read is bounds-checked and a bad offset reads as zero, so a damaged font draws badly
+/// rather than trapping.
+namespace retina
+
+@derive(Copy)
+pub struct Seg { pub ax: f32, pub ay: f32, pub cx: f32, pub cy: f32, pub bx: f32, pub by: f32, pub curve: bool }
+
+pub struct Face {
+    pub name: str
+    pub upem: f32
+    pub ascent: f32
+    pub descent: f32
+    priv data: Vec<u8>
+    priv long_loca: bool
+    priv glyphs: u64
+    priv n_hm: u64
+    priv loca: u64
+    priv glyf: u64
+    priv hmtx: u64
+    priv cmap: u64
+    /// Offsets of the `GPOS` pair-adjustment subtables the `kern` feature uses.
+    priv pairs: Vec<u64>
+}
+
+pub struct NotAFont {}
+
+@inline
+priv fn u16_at(d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len() { return 0 }
+    (d[at].to_u64() << 8) | d[at + 1].to_u64()
+}
+
+@inline
+priv fn i16_at(d: [u8], at: u64) -> i64 {
+    let v = u16_at(d, at)
+    if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }
+}
+
+@inline
+priv fn u32_at(d: [u8], at: u64) -> u64 { (u16_at(d, at) << 16) | u16_at(d, at + 2) }
+
+priv fn table(d: [u8], tag: [u8]) -> u64 {
+    let n = u16_at(d, 4)
+    for i in 0..n {
+        let at = 12 + i * 16
+        if at + 16 > d.len() { return 0 }
+        if d[at] == tag[0] && d[at + 1] == tag[1] && d[at + 2] == tag[2] && d[at + 3] == tag[3] {
+            return u32_at(d, at + 8)
+        }
+    }
+    0
+}
+
+pub fn Face.parse(name: str, move data: Vec<u8>) -> retina.Face fails { retina.NotAFont } {
+    let head = table(data, b"head")
+    let hhea = table(data, b"hhea")
+    let maxp = table(data, b"maxp")
+    let loca = table(data, b"loca")
+    let glyf = table(data, b"glyf")
+    let hmtx = table(data, b"hmtx")
+    let cm = table(data, b"cmap")
+    if head == 0 || hhea == 0 || maxp == 0 || loca == 0 || glyf == 0 || hmtx == 0 || cm == 0 { fail retina.NotAFont {} }
+    let cmap: u64 = 0
+    for i in 0..u16_at(data, cm + 2) {
+        let sub = cm + u32_at(data, cm + 4 + i * 8 + 4)
+        if u16_at(data, sub) == 4 { cmap = sub }
+    }
+    let upem = u16_at(data, head + 18).to_f32()
+    if cmap == 0 || upem == 0.0 { fail retina.NotAFont {} }
+    let pairs = kern_tables(data, table(data, b"GPOS"))
+    retina.Face {
+        name: name.clone(), upem
+        ascent: i16_at(data, hhea + 4).to_f32(), descent: i16_at(data, hhea + 6).to_f32()
+        long_loca: u16_at(data, head + 50) != 0, glyphs: u16_at(data, maxp + 4), n_hm: u16_at(data, hhea + 34)
+        loca, glyf, hmtx, cmap, pairs, data: move data
+    }
+}
+
+priv fn kern_tables(d: [u8], gpos: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if gpos == 0 { return move out }
+    let feats = gpos + u16_at(d, gpos + 6)
+    let looks = gpos + u16_at(d, gpos + 8)
+    let used: Vec<u64> = []
+    for i in 0..u16_at(d, feats) {
+        let rec = feats + 2 + i * 6
+        if u32_at(d, rec) != 0x6b65726e { continue }
+        let f = feats + u16_at(d, rec + 4)
+        for j in 0..u16_at(d, f + 2) {
+            let ix = u16_at(d, f + 4 + j * 2)
+            if !used.contains(ix) { used.push(ix) }
+        }
+    }
+    for ix in used {
+        let look = looks + u16_at(d, looks + 2 + ix * 2)
+        let kind = u16_at(d, look)
+        for s in 0..u16_at(d, look + 4) {
+            let sub = look + u16_at(d, look + 6 + s * 2)
+            if kind == 2 {
+                out.push(sub)
+            } else if kind == 9 && u16_at(d, sub + 2) == 2 {
+                out.push(sub + u32_at(d, sub + 4))
+            }
+        }
+    }
+    move out
+}
+
+pub fn Face.glyph(f: retina.Face, ch: u32) -> u64 {
+    if ch > 0xffff { return 0 }
+    let d = f.data.view_of()
+    let c = ch.to_u64()
+    let t = f.cmap
+    let n = u16_at(d, t + 6) / 2
+    for i in 0..n {
+        let end = u16_at(d, t + 14 + i * 2)
+        if c > end { continue }
+        let start = u16_at(d, t + 16 + n * 2 + i * 2)
+        if c < start { return 0 }
+        let delta = u16_at(d, t + 16 + n * 4 + i * 2)
+        let ro_at = t + 16 + n * 6 + i * 2
+        let ro = u16_at(d, ro_at)
+        if ro == 0 { return (c + delta) & 0xffff }
+        let g = u16_at(d, ro_at + ro + (c - start) * 2)
+        return if g == 0 { 0 } else { (g + delta) & 0xffff }
+    }
+    0
+}
+
+pub fn Face.advance(f: retina.Face, g: u64) -> f32 {
+    if f.n_hm == 0 { return 0.0 }
+    u16_at(f.data, f.hmtx + std.num.min(g, f.n_hm - 1) * 4).to_f32()
+}
+
+priv fn coverage(d: [u8], t: u64, g: u64) -> Option<u64> {
+    let n = u16_at(d, t + 2)
+    let lists = u16_at(d, t) == 1
+    let step: u64 = if lists { 2 } else { 6 }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = t + 4 + mid * step
+        let first = u16_at(d, at)
+        let last = if lists { first } else { u16_at(d, at + 2) }
+        if g < first {
+            hi = mid
+        } else if g > last {
+            lo = mid + 1
+        } else {
+            return .Some(if lists { mid } else { u16_at(d, at + 4) + g - first })
+        }
+    }
+    .None
+}
+
+priv fn class_of(d: [u8], t: u64, g: u64) -> u64 {
+    if u16_at(d, t) == 1 {
+        let start = u16_at(d, t + 2)
+        if g < start || g >= start + u16_at(d, t + 4) { return 0 }
+        return u16_at(d, t + 6 + (g - start) * 2)
+    }
+    for i in 0..u16_at(d, t + 2) {
+        let at = t + 4 + i * 6
+        if g < u16_at(d, at) { return 0 }
+        if g <= u16_at(d, at + 2) { return u16_at(d, at + 4) }
+    }
+    0
+}
+
+priv fn value_len(fmt: u64) -> u64 {
+    let n: u64 = 0
+    for b in 0..8u64 { n += (fmt >> b) & 1 }
+    n * 2
+}
+
+/// The kerning between two glyphs, in font units.
+pub fn Face.kern(f: retina.Face, a: u64, b: u64) -> f32 {
+    let d = f.data.view_of()
+    for t in f.pairs {
+        let .Some(ci) = coverage(d, t + u16_at(d, t + 2), a) else { continue }
+        let f1 = u16_at(d, t + 4)
+        let l1 = value_len(f1)
+        let l2 = value_len(u16_at(d, t + 6))
+        // The x-advance follows x- and y-placement when those are present.
+        let skip = ((f1 & 1) + ((f1 >> 1) & 1)) * 2
+        if u16_at(d, t) == 1 {
+            let set = t + u16_at(d, t + 10 + ci * 2)
+            let rec = 2 + l1 + l2
+            for i in 0..u16_at(d, set) {
+                let at = set + 2 + i * rec
+                if u16_at(d, at) == b { return if (f1 & 4) != 0 { i16_at(d, at + 2 + skip).to_f32() } else { 0.0 } }
+            }
+        } else {
+            let c1 = class_of(d, t + u16_at(d, t + 8), a)
+            let c2 = class_of(d, t + u16_at(d, t + 10), b)
+            // Class 0 is "everything else": a later subtable may still name this pair.
+            if c2 == 0 { continue }
+            let at = t + 16 + (c1 * u16_at(d, t + 14) + c2) * (l1 + l2)
+            return if (f1 & 4) != 0 { i16_at(d, at + skip).to_f32() } else { 0.0 }
+        }
+    }
+    0.0
+}
+
+/// Appends a glyph's outline in font units, y up.
+pub fn Face.outline(f: retina.Face, g: u64, mut out: Vec<retina.Seg>) { glyph_into(f, g, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, mut out) }
+
+@derive(Copy)
+priv struct P { x: f32, y: f32, on: bool }
+
+priv fn put(mut out: Vec<retina.Seg>, a: P, c: P, b: P, curve: bool) {
+    out.push(retina.Seg { ax: a.x, ay: a.y, cx: c.x, cy: c.y, bx: b.x, by: b.y, curve })
+}
+
+priv fn f2dot14(d: [u8], at: u64) -> f32 { i16_at(d, at).to_f32() / 16384.0 }
+
+priv fn glyph_into(f: retina.Face, g: u64, m: [f32; 6], depth: u64, mut out: Vec<retina.Seg>) {
+    if g >= f.glyphs || depth > 5 { return }
+    let d = f.data.view_of()
+    let (a, b) = if f.long_loca {
+        (u32_at(d, f.loca + g * 4), u32_at(d, f.loca + g * 4 + 4))
+    } else {
+        (u16_at(d, f.loca + g * 2) * 2, u16_at(d, f.loca + g * 2 + 2) * 2)
+    }
+    if b <= a { return }
+    let at = f.glyf + a
+    let contours = i16_at(d, at)
+    if contours < 0 {
+        let p = at + 10
+        loop {
+            let flags = u16_at(d, p)
+            let sub = u16_at(d, p + 2)
+            p += 4
+            let dx: f32 = 0.0
+            let dy: f32 = 0.0
+            if (flags & 1) != 0 {
+                if (flags & 2) != 0 { dx = i16_at(d, p).to_f32(); dy = i16_at(d, p + 2).to_f32() }
+                p += 4
+            } else {
+                if (flags & 2) != 0 && p + 2 <= d.len() { dx = d[p].to_i8().to_f32(); dy = d[p + 1].to_i8().to_f32() }
+                p += 2
+            }
+            let s: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+            if (flags & 8) != 0 {
+                s[0] = f2dot14(d, p)
+                s[3] = s[0]
+                p += 2
+            } else if (flags & 0x40) != 0 {
+                s[0] = f2dot14(d, p)
+                s[3] = f2dot14(d, p + 2)
+                p += 4
+            } else if (flags & 0x80) != 0 {
+                for i in 0..4u64 { s[i] = f2dot14(d, p + i * 2) }
+                p += 8
+            }
+            let t: [f32; 6] = [
+                m[0] * s[0] + m[2] * s[1], m[1] * s[0] + m[3] * s[1],
+                m[0] * s[2] + m[2] * s[3], m[1] * s[2] + m[3] * s[3],
+                m[0] * dx + m[2] * dy + m[4], m[1] * dx + m[3] * dy + m[5],
+            ]
+            glyph_into(f, sub, t, depth + 1, mut out)
+            if (flags & 0x20) == 0 || p >= d.len() { break }
+        }
+        return
+    }
+    let nc = contours.to_u64()
+    if nc == 0 { return }
+    let np = u16_at(d, at + 10 + (nc - 1) * 2) + 1
+    let p = at + 10 + nc * 2
+    p += 2 + u16_at(d, p)
+    let flags: Vec<u8> = Vec.with_capacity(np)
+    while flags.len() < np {
+        if p >= d.len() { return }
+        let fl = d[p]
+        p += 1
+        flags.push(fl)
+        if (fl & 8) != 0 {
+            if p >= d.len() { return }
+            let rep = d[p]
+            p += 1
+            for _r in 0..rep { if flags.len() < np { flags.push(fl) } }
+        }
+    }
+    let xs: Vec<f32> = Vec.with_capacity(np)
+    let ys: Vec<f32> = Vec.with_capacity(np)
+    for axis in 0..2u64 {
+        let short: u8 = if axis == 0 { 2 } else { 4 }
+        let same: u8 = if axis == 0 { 16 } else { 32 }
+        let v: i64 = 0
+        for fl in flags {
+            if (fl & short) != 0 {
+                if p >= d.len() { return }
+                let q = d[p].to_i64()
+                p += 1
+                v += if (fl & same) != 0 { q } else { 0 - q }
+            } else if (fl & same) == 0 {
+                v += i16_at(d, p)
+                p += 2
+            }
+            if axis == 0 { xs.push(v.to_f32()) } else { ys.push(v.to_f32()) }
+        }
+    }
+    let first: u64 = 0
+    for c in 0..nc {
+        let end = u16_at(d, at + 10 + c * 2)
+        if end >= np || end < first { return }
+        let n = end - first + 1
+        let pts: Vec<P> = Vec.with_capacity(n)
+        for i in first..=end {
+            pts.push(P { x: m[0] * xs[i] + m[2] * ys[i] + m[4], y: m[1] * xs[i] + m[3] * ys[i] + m[5], on: (flags[i] & 1) != 0 })
+        }
+        first = end + 1
+        if n >= 2 { contour(pts, mut out) }
+    }
+}
+
+priv fn halfway(a: P, b: P) -> P { P { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, on: true } }
+
+/// Two off-curve points in a row imply an on-curve point halfway between them.
+priv fn contour(pts: Vec<P>, mut out: Vec<retina.Seg>) {
+    let n = pts.len()
+    let start = if pts[0].on { pts[0] } else if pts[n - 1].on { pts[n - 1] } else { halfway(pts[0], pts[n - 1]) }
+    let cur = start
+    let ctrl: Option<P> = .None
+    for i in 0..n {
+        let q = pts[if pts[0].on { (i + 1) % n } else { i }]
+        if q.on {
+            match ctrl {
+                .Some(c) => put(mut out, cur, c, q, true)
+                .None => put(mut out, cur, cur, q, false)
+            }
+            cur = q
+            ctrl = .None
+        } else {
+            if ctrl is .Some(c) {
+                let mid = halfway(c, q)
+                put(mut out, cur, c, mid, true)
+                cur = mid
+            }
+            ctrl = .Some(q)
+        }
+    }
+    match ctrl {
+        .Some(c) => put(mut out, cur, c, start, true)
+        .None => put(mut out, cur, cur, start, false)
+    }
+}

@@ -1,0 +1,62 @@
+/// Retina's own icons, drawn as strokes on a 20-point grid so they match everywhere.
+namespace retina
+
+@derive(Copy, Eq)
+pub enum Icon { Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight }
+
+pub fn icon(mut v: ui.View<retina.Msg>, key: str, which: retina.Icon, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let k = size / 20.0
+        let st = ui.canvas.StrokeStyle { width: 1.5 * std.f32.max(k, 0.8), ink, caps: 1 }
+        match which {
+            .Image => {
+                poly(mut c, k, [3.0, 4.0, 17.0, 4.0, 17.0, 16.0, 3.0, 16.0, 3.0, 4.0], st)
+                poly(mut c, k, [3.0, 14.0, 7.5, 9.5, 11.0, 13.0, 13.0, 11.0, 17.0, 15.0], st)
+                c.arc(at(k, 13.0, 7.5), 1.1 * k, 0.0, 6.2831, st)
+            }
+            .Text => { poly(mut c, k, [4.0, 6.0, 4.0, 4.0, 16.0, 4.0, 16.0, 6.0], st); poly(mut c, k, [10.0, 4.0, 10.0, 16.5], st); poly(mut c, k, [7.5, 16.5, 12.5, 16.5], st) }
+            .Rect => poly(mut c, k, [3.5, 4.5, 16.5, 4.5, 16.5, 15.5, 3.5, 15.5, 3.5, 4.5], st)
+            .Ellipse => c.arc(at(k, 10.0, 10.0), 6.8 * k, 0.0, 6.2831, st)
+            .Spark => {
+                poly(mut c, k, [9.0, 3.0, 10.6, 8.4, 16.0, 10.0, 10.6, 11.6, 9.0, 17.0, 7.4, 11.6, 2.0, 10.0, 7.4, 8.4, 9.0, 3.0], st)
+                poly(mut c, k, [16.0, 2.5, 16.0, 6.0], st)
+                poly(mut c, k, [14.2, 4.2, 17.8, 4.2], st)
+            }
+            .Layers => { poly(mut c, k, [10.0, 3.0, 17.0, 7.0, 10.0, 11.0, 3.0, 7.0, 10.0, 3.0], st); poly(mut c, k, [3.0, 10.5, 10.0, 14.5, 17.0, 10.5], st); poly(mut c, k, [3.0, 13.8, 10.0, 17.8, 17.0, 13.8], st) }
+            .History => { c.arc(at(k, 10.0, 10.0), 7.0 * k, 0.0, 6.2831, st); poly(mut c, k, [10.0, 6.0, 10.0, 10.2, 12.8, 12.0], st) }
+            .Undo => { poly(mut c, k, [7.0, 4.0, 3.5, 7.5, 7.0, 11.0], st); poly(mut c, k, [3.5, 7.5, 12.0, 7.5], st); c.arc(at(k, 12.0, 11.5), 4.0 * k, 0.0 - 1.5708, 1.5708, st); poly(mut c, k, [12.0, 15.5, 8.0, 15.5], st) }
+            .Redo => { poly(mut c, k, [13.0, 4.0, 16.5, 7.5, 13.0, 11.0], st); poly(mut c, k, [16.5, 7.5, 8.0, 7.5], st); c.arc(at(k, 8.0, 11.5), 4.0 * k, 1.5708, 4.7124, st); poly(mut c, k, [8.0, 15.5, 12.0, 15.5], st) }
+            .Back => poly(mut c, k, [12.0, 4.5, 6.5, 10.0, 12.0, 15.5], st)
+            .Eye | .EyeOff => {
+                c.quad_bezier(at(k, 2.5, 10.0), at(k, 10.0, 1.5), at(k, 17.5, 10.0), st)
+                c.quad_bezier(at(k, 2.5, 10.0), at(k, 10.0, 18.5), at(k, 17.5, 10.0), st)
+                if which is .Eye { c.arc(at(k, 10.0, 10.0), 2.2 * k, 0.0, 6.2831, st) } else { poly(mut c, k, [4.0, 16.0, 16.0, 4.0], st) }
+            }
+            .Up => { poly(mut c, k, [10.0, 16.0, 10.0, 4.0], st); poly(mut c, k, [5.5, 8.5, 10.0, 4.0, 14.5, 8.5], st) }
+            .Down => { poly(mut c, k, [10.0, 4.0, 10.0, 16.0], st); poly(mut c, k, [5.5, 11.5, 10.0, 16.0, 14.5, 11.5], st) }
+            .Copy => { poly(mut c, k, [7.0, 7.0, 16.5, 7.0, 16.5, 16.5, 7.0, 16.5, 7.0, 7.0], st); poly(mut c, k, [13.0, 4.0, 3.5, 4.0, 3.5, 13.0], st) }
+            .Trash => { poly(mut c, k, [3.5, 5.5, 16.5, 5.5], st); poly(mut c, k, [7.5, 5.5, 7.5, 3.2, 12.5, 3.2, 12.5, 5.5], st); poly(mut c, k, [5.0, 5.5, 5.8, 17.0, 14.2, 17.0, 15.0, 5.5], st) }
+            .Fork => { poly(mut c, k, [6.0, 3.5, 6.0, 16.5], st); c.quad_bezier(at(k, 6.0, 13.0), at(k, 14.0, 13.0), at(k, 14.0, 6.0), st); poly(mut c, k, [11.0, 8.5, 14.0, 5.5, 17.0, 8.5], st) }
+            .Plus => { poly(mut c, k, [10.0, 4.0, 10.0, 16.0], st); poly(mut c, k, [4.0, 10.0, 16.0, 10.0], st) }
+            .AlignLeft => rows(mut c, k, 3.5, 3.5, st)
+            .AlignCenter => rows(mut c, k, 3.5, 6.0, st)
+            .AlignRight => rows(mut c, k, 3.5, 8.5, st)
+        }
+    }
+}
+
+priv fn rows(mut c: ui.canvas.Ctx, k: f32, x: f32, short: f32, st: ui.canvas.StrokeStyle) {
+    poly(mut c, k, [x, 5.0, 16.5, 5.0], st)
+    poly(mut c, k, [short, 10.0, short + 8.0, 10.0], st)
+    poly(mut c, k, [x, 15.0, 16.5, 15.0], st)
+}
+
+priv fn at(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * k, y * k) }
+
+priv fn poly(mut c: ui.canvas.Ctx, k: f32, p: [f32], st: ui.canvas.StrokeStyle) {
+    let i: u64 = 0
+    while i + 3 < p.len {
+        c.line(at(k, p[i], p[i + 1]), at(k, p[i + 2], p[i + 3]), st)
+        i += 2
+    }
+}

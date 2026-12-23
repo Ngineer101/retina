@@ -1,0 +1,138 @@
+namespace retina
+
+priv fn face() -> retina.Face needs { std.sys.Fs } fails { std.sys.IoError, retina.NotAFont } {
+    let data = std.sys.Fs.read("assets/fonts/Poppins-SemiBold.ttf")?
+    retina.Face.parse("Poppins SemiBold", move data)?
+}
+
+/// `side` square, red on the left half and blue on the right.
+priv fn split_image(side: u32) -> image.Image {
+    let px: Vec<u8> = []
+    for _y in 0..side {
+        for x in 0..side {
+            let left = x < side / 2
+            px.push(if left { 255 } else { 0 })
+            px.push(0)
+            px.push(if left { 0 } else { 255 })
+            px.push(255)
+        }
+    }
+    image.Image { w: side, h: side, pixels: px }
+}
+
+priv fn at(img: image.Image, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let i = (y * img.w.to_u64() + x) * 4
+    (img.pixels[i], img.pixels[i + 1], img.pixels[i + 2], img.pixels[i + 3])
+}
+
+/// More than a rounding step apart: sums of edge areas start from a different column in a part.
+priv fn apart(a: u8, b: u8) -> bool { std.num.max(a, b) - std.num.min(a, b) > 1 }
+
+test "a rectangle covers its box and nothing else" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = retina.Doc.new(40.0, 40.0)
+        let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "r", x: 10.0, y: 10.0, w: 20.0, h: 20.0, fill: retina.Fill { a: 0xff0000 } })
+        let img = retina.render_page(d, retina.Assets { faces: [], pictures: [] }, 1.0)
+        assert at(img, 9, 20) == (255, 255, 255, 255)
+        assert at(img, 10, 20) == (255, 0, 0, 255)
+        assert at(img, 29, 20) == (255, 0, 0, 255)
+        assert at(img, 30, 20) == (255, 255, 255, 255)
+    }
+}
+
+test "a quarter turn swaps width and height" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = retina.Doc.new(40.0, 40.0)
+        let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "r", x: 5.0, y: 15.0, w: 30.0, h: 10.0, rot: 1.5707964, fill: retina.Fill { a: 0 } })
+        let img = retina.render_page(d, retina.Assets { faces: [], pictures: [] }, 1.0)
+        assert at(img, 20, 8) == (0, 0, 0, 255)
+        assert at(img, 8, 20) == (255, 255, 255, 255)
+    }
+}
+
+test "images cover their frame and keep their sides" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let a = retina.Assets { faces: [], pictures: [retina.Picture.new("p", split_image(256))] }
+        let d = retina.Doc.new(64.0, 32.0)
+        let _ = d.add(retina.Layer { id: 0, kind: .Image, name: "i", w: 64.0, h: 32.0, blob: "p" })
+        let img = retina.render_page(d, a, 1.0)
+        assert at(img, 2, 2) == (255, 0, 0, 255)
+        assert at(img, 61, 30) == (0, 0, 255, 255)
+    }
+}
+
+test "drawing part of a page matches the same part of the whole" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let a = retina.Assets { faces: [face()?], pictures: [retina.Picture.new("p", split_image(128))] }
+        let d = retina.Doc.new(120.0, 90.0)
+        let _ = d.add(retina.Layer { id: 0, kind: .Image, name: "i", x: 10.0, y: 10.0, w: 70.0, h: 60.0, rot: 0.3, radius: 9.0, shadow: 0.6, blob: "p", adjust: retina.Adjust { contrast: 0.4, vignette: 0.5 } })
+        let _ = d.add(retina.Layer { id: 0, kind: .Text, name: "t", x: 8.0, y: 20.0, w: 100.0, h: 40.0, rot: 0.0 - 0.2, size: 30.0, text: "Hi there" })
+        let whole = retina.render_page(d, a, 1.0)
+        let part: Vec<u8> = []
+        retina.render(d, a, retina.Camera { scale: 1.0, ox: 0.0, oy: 0.0 }, retina.Clip { x0: 33, y0: 17, x1: 90, y1: 71 }, mut part)
+        let bad: u64 = 0
+        for y in 17..71u64 {
+            for x in 33..90u64 {
+                let i = ((y - 17) * 57 + x - 33) * 4
+                let (r, g, b, _) = at(whole, x, y)
+                if apart(part[i], r) || apart(part[i + 1], g) || apart(part[i + 2], b) { bad += 1 }
+            }
+        }
+        assert bad == 0
+    }
+}
+
+test "neutral adjustments are the identity" {
+    let c = retina.tone_curves(retina.Adjust {})
+    for i in 0..256u64 { assert c[i].to_u64() == i }
+}
+
+test "tone curves never turn back on themselves" {
+    for e in [retina.Adjust { exposure: 1.0, contrast: 1.0 }, retina.Adjust { exposure: 0.0 - 1.0, fade: 1.0 }, retina.Adjust { highlights: 0.0 - 1.0 }, retina.Adjust { shadows: 0.0 - 1.0 }, retina.Adjust { shadows: 1.0, highlights: 0.0 - 1.0, contrast: 0.0 - 1.0 }] {
+        let c = retina.tone_curves(e)
+        for i in 1..256u64 { assert c[i] >= c[i - 1] }
+    }
+}
+
+test "text wraps between words and the caret follows" {
+    provide { std.sys.Host } {
+        let f = face()?
+        let one = retina.lay_out(f, "hello world", 20.0, 1000.0, 1.0, 0.0, 0)
+        assert one.lines == 1
+        let two = retina.lay_out(f, "hello world", 20.0, 70.0, 1.0, 0.0, 0)
+        assert two.lines == 2
+        assert two.stop(6).line == 1 && two.stop(6).x == 0.0
+        assert two.nearest(0.0, 25.0) == 6
+        let hard = retina.lay_out(f, "a\n\nb", 20.0, 500.0, 1.0, 0.0, 1)
+        assert hard.lines == 3 && hard.stop(4).line == 2
+    }
+}
+
+test "kerning matches the font's own table" {
+    provide { std.sys.Host } {
+        // Reference values read with fontTools.
+        let f = retina.Face.parse("DM Serif Display", std.sys.Fs.read("assets/fonts/DMSerifDisplay-Regular.ttf")?)?
+        assert f.kern(f.glyph('A'), f.glyph('V')) == 0.0 - 113.0
+        assert f.kern(f.glyph('T'), f.glyph('o')) == 0.0 - 76.0
+        assert f.kern(f.glyph('H'), f.glyph('H')) == 0.0
+    }
+}
+
+test "a document survives JSON, and missing fields take their defaults" {
+    let d = retina.Doc.new(100.0, 50.0)
+    let _ = d.add(retina.Layer { id: 0, kind: .Text, name: "t", text: "a \"b\"\n\u{e9}", rot: 0.1 })
+    let back = std.json.decode<retina.Doc>(std.json.encode(d))?
+    assert back == d
+    let l = std.json.decode<retina.Layer>("{\"id\":4,\"kind\":\"Rect\",\"name\":\"x\"}")?
+    assert l.opacity == 1.0 && l.id == 4
+}
+
+test "reorder and hit testing agree on what is on top" {
+    let d = retina.Doc.new(100.0, 100.0)
+    let a = d.add(retina.Layer { id: 0, kind: .Rect, name: "a" })
+    let b = d.add(retina.Layer { id: 0, kind: .Rect, name: "b" })
+    assert d.hit(50.0, 50.0, 0.0) == .Some(b)
+    d.reorder(1, 0)
+    assert d.hit(50.0, 50.0, 0.0) == .Some(a)
+    assert d.hit(150.0, 50.0, 0.0) is .None
+}

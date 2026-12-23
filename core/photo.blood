@@ -1,0 +1,129 @@
+/// Bringing outside images in: decoding, and turning phone photos the right way up.
+namespace retina
+
+/// The largest image a layer takes: 64 megapixels, past current phone and most camera sensors.
+pub const MAX_PIXELS: u64 = 64000000
+
+/// Decodes any supported format, upright.
+pub fn load_picture(bytes: [u8]) -> image.Image fails { image.Error } {
+    let caps = image.Caps.default()
+    caps.max_pixels = MAX_PIXELS
+    let img = image.decode(bytes, caps)?
+    upright(move img, orientation(bytes))
+}
+
+/// The EXIF orientation of a JPEG, `1..=8`; `1`, upright, when there is none.
+pub fn orientation(b: [u8]) -> u64 {
+    if b.len() < 4 || b[0] != 0xff || b[1] != 0xd8 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xff && b[at + 1] != 0xda {
+        let len = (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+        if b[at + 1] == 0xe1 && at + 18 <= b.len() && b[at + 4] == 'E' && b[at + 5] == 'x' && b[at + 6] == 'i' && b[at + 7] == 'f' {
+            return tiff_orientation(b[at + 10..std.num.min(at + 2 + len, b.len())])
+        }
+        at += 2 + len
+    }
+    1
+}
+
+priv fn tiff_orientation(t: [u8]) -> u64 {
+    if t.len() < 8 { return 1 }
+    let little = t[0] == 'I'
+    let ifd = (tiff_u16(t, if little { 6 } else { 4 }, little) << 16) | tiff_u16(t, if little { 4 } else { 6 }, little)
+    for i in 0..tiff_u16(t, ifd, little) {
+        let e = ifd + 2 + i * 12
+        if tiff_u16(t, e, little) == 0x0112 {
+            let v = tiff_u16(t, e + 8, little)
+            return if v >= 1 && v <= 8 { v } else { 1 }
+        }
+    }
+    1
+}
+
+priv fn tiff_u16(t: [u8], at: u64, little: bool) -> u64 {
+    if at + 2 > t.len() { return 0 }
+    let a = t[at].to_u64()
+    let b = t[at + 1].to_u64()
+    if little { (b << 8) | a } else { (a << 8) | b }
+}
+
+/// Undoes an EXIF orientation.
+pub fn upright(move img: image.Image, o: u64) -> image.Image {
+    if o <= 1 || o > 8 { return move img }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let turned = o >= 5
+    let nw = if turned { h } else { w }
+    let nh = if turned { w } else { h }
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match o {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                _ => (w - 1 - y, x)
+            }
+            let i = (sy * w + sx) * 4
+            for c in 0..4u64 { px.push(img.pixels[i + c]) }
+        }
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: px }
+}
+
+/// Up to `n` colours that characterise a picture, most common first, each clearly unlike the rest.
+pub fn palette(img: image.Image, n: u64) -> Vec<u32> {
+    let count = Vec.filled<u64>(4096, 0)
+    let sums = Vec.filled<u64>(4096 * 3, 0)
+    let total = img.w.to_u64() * img.h.to_u64()
+    let step = std.num.max(total / 40000, 1)
+    let i: u64 = 0
+    while i < total {
+        let p = i * 4
+        if img.pixels[p + 3] > 127 {
+            let r = img.pixels[p].to_u64()
+            let g = img.pixels[p + 1].to_u64()
+            let b = img.pixels[p + 2].to_u64()
+            let k = (r >> 4 << 8) | (g >> 4 << 4) | (b >> 4)
+            count[k] += 1
+            sums[k * 3] += r
+            sums[k * 3 + 1] += g
+            sums[k * 3 + 2] += b
+        }
+        i += step
+    }
+    let out: Vec<u32> = []
+    // Widely separated colours first; relax the spacing if the picture has few.
+    let gap: i64 = 90
+    while out.len() < n && gap > 10 {
+        let best: u64 = 0
+        let found: Option<u32> = .None
+        for k in 0..4096u64 {
+            if count[k] <= best { continue }
+            let r = sums[k * 3] / count[k]
+            let g = sums[k * 3 + 1] / count[k]
+            let b = sums[k * 3 + 2] / count[k]
+            let c = ((r << 16) | (g << 8) | b).to_u32()
+            let far = true
+            for o in out { if spread(o, c) < gap { far = false } }
+            if far {
+                best = count[k]
+                found = .Some(c)
+            }
+        }
+        match found {
+            .Some(c) => out.push(c)
+            .None => gap -= 20
+        }
+    }
+    out
+}
+
+priv fn spread(a: u32, b: u32) -> i64 {
+    let d: i64 = 0
+    for s in [16u32, 8, 0] { d += std.i64.abs(((a >> s) & 255).to_i64() - ((b >> s) & 255).to_i64()) }
+    d
+}

@@ -1,0 +1,476 @@
+/// The compositor. It draws a `Doc` at any scale into straight RGBA, for the canvas, thumbnails
+/// and exports alike, so what you see is what you save.
+namespace retina
+
+/// An image as a pyramid of halved copies. Sampling the level nearest the output size keeps a
+/// 40-megapixel photo as cheap to draw as a small one, and free of shimmer.
+pub struct Picture {
+    pub hash: str
+    pub levels: Vec<image.Image>
+    pub opaque: bool
+}
+
+pub struct Assets {
+    pub faces: Vec<retina.Face>
+    pub pictures: Vec<retina.Picture>
+}
+
+/// Maps the artboard to device pixels: `px = x * scale + ox`.
+@derive(Copy, Eq)
+pub struct Camera { pub scale: f32, pub ox: f32, pub oy: f32 }
+
+/// A device-pixel rectangle, `x1`/`y1` exclusive.
+@derive(Copy, Eq, Show)
+pub struct Clip { pub x0: i64, pub y0: i64, pub x1: i64, pub y1: i64 }
+
+pub fn Clip.is_empty(c: retina.Clip) -> bool { c.x0 >= c.x1 || c.y0 >= c.y1 }
+
+pub fn Clip.join(a: retina.Clip, b: retina.Clip) -> retina.Clip {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    retina.Clip { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+pub fn Clip.meet(a: retina.Clip, b: retina.Clip) -> retina.Clip {
+    retina.Clip { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+
+pub fn Assets.face(a: retina.Assets, name: str) -> Option<u64> {
+    for i in 0..a.faces.len() { if a.faces[i].name == name { return .Some(i) } }
+    if a.faces.len() > 0 { .Some(0) } else { .None }
+}
+
+pub fn Assets.picture(a: retina.Assets, hash: str) -> Option<u64> {
+    for i in 0..a.pictures.len() { if a.pictures[i].hash == hash { return .Some(i) } }
+    .None
+}
+
+pub fn Picture.new(hash: str, move img: image.Image) -> retina.Picture {
+    let opaque = true
+    let i: u64 = 3
+    while i < img.pixels.len() {
+        if img.pixels[i] != 255 { opaque = false; break }
+        i += 4
+    }
+    let levels: Vec<image.Image> = []
+    levels.push(move img)
+    loop {
+        let top = levels.len() - 1
+        if levels[top].w < 64 || levels[top].h < 64 { break }
+        let next = halved(levels[top])
+        levels.push(move next)
+    }
+    retina.Picture { hash: hash.clone(), levels, opaque }
+}
+
+/// Averages 2x2 blocks, weighting colour by alpha so clear pixels don't bleed into edges.
+priv fn halved(src: image.Image) -> image.Image {
+    let w = src.w.to_u64() / 2
+    let h = src.h.to_u64() / 2
+    let s = src.pixels.view_of()
+    let row = src.w.to_u64() * 4
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let a = y * 2 * row + x * 8
+            let b = a + 4
+            let c = a + row
+            let d = c + 4
+            let wa = s[a + 3].to_u32()
+            let wb = s[b + 3].to_u32()
+            let wc = s[c + 3].to_u32()
+            let wd = s[d + 3].to_u32()
+            let sum = wa + wb + wc + wd
+            if sum == 0 {
+                for _i in 0..4u64 { px.push(0) }
+            } else {
+                for i in 0..3u64 {
+                    let v = s[a + i].to_u32() * wa + s[b + i].to_u32() * wb + s[c + i].to_u32() * wc + s[d + i].to_u32() * wd
+                    px.push(((v + sum / 2) / sum).to_u8())
+                }
+                px.push(((sum + 2) / 4).to_u8())
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+}
+
+/// A layer resolved for one frame: everything the pixel loop needs, worked out once.
+priv struct Ready {
+    kind: retina.Kind
+    clip: retina.Clip
+    cx: f32
+    cy: f32
+    hw: f32
+    hh: f32
+    cos: f32
+    sin: f32
+    radius: f32
+    alpha: f32
+    shadow: f32
+    fill: Paint
+    mask: Option<retina.Mask>
+    pic: u64
+    level: u64
+    /// Image frame to texel: `u = lx * su + tu`.
+    su: f32
+    sv: f32
+    tu: f32
+    tv: f32
+    graded: bool
+    /// Red, green and blue tone curves, 256 entries each.
+    curve: Vec<u8>
+    sat: f32
+    vignette: f32
+}
+
+@derive(Copy)
+priv struct Paint { r: f32, g: f32, b: f32, r2: f32, g2: f32, b2: f32, gradient: bool, dx: f32, dy: f32 }
+
+priv fn paint_of(f: retina.Fill, hw: f32, hh: f32) -> Paint {
+    let (s, c) = std.f32.sin_cos(f.angle * 0.017453292)
+    // Scaled so the ramp just reaches the corners at every angle.
+    let reach = std.f32.max(std.f32.abs(c) * hw + std.f32.abs(s) * hh, 0.001) * 2.0
+    Paint {
+        r: ((f.a >> 16) & 255).to_f32(), g: ((f.a >> 8) & 255).to_f32(), b: (f.a & 255).to_f32()
+        r2: ((f.b >> 16) & 255).to_f32(), g2: ((f.b >> 8) & 255).to_f32(), b2: (f.b & 255).to_f32()
+        gradient: f.gradient, dx: c / reach, dy: s / reach
+    }
+}
+
+/// One tone curve per channel. The order follows a photographer's: light, then colour, then fade.
+pub fn tone_curves(a: retina.Adjust) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(768)
+    for ch in 0..3u64 {
+        for i in 0..256u64 {
+            let v = i.to_f32() / 255.0
+            if a.exposure > 0.0 {
+                // Rolls off into white, the way film does, instead of clipping.
+                v = 1.0 - std.f32.pow(1.0 - v, 1.0 + a.exposure * 1.6)
+            } else {
+                v = v * (1.0 + a.exposure * 0.75)
+            }
+            let u = 1.0 - v
+            v += a.shadows * 1.5 * v * u * u * u + a.highlights * 1.5 * v * v * v * u
+            if ch == 0 { v *= 1.0 + a.warmth * 0.16 + a.tint * 0.06 }
+            if ch == 1 { v *= 1.0 + a.warmth * 0.02 - a.tint * 0.12 }
+            if ch == 2 { v *= 1.0 - a.warmth * 0.18 + a.tint * 0.06 }
+            v = std.f32.clamp(v, 0.0, 1.0)
+            if a.contrast > 0.0 {
+                v = std.f32.lerp(v, v * v * (3.0 - 2.0 * v), a.contrast)
+            } else {
+                v = 0.5 + (v - 0.5) * (1.0 + a.contrast * 0.6)
+            }
+            if a.fade > 0.0 { v = v * (1.0 - a.fade * 0.22) + a.fade * 0.13 }
+            out.push((std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    out
+}
+
+/// The device pixels a layer can touch, its shadow included.
+pub fn layer_clip(l: retina.Layer, cam: retina.Camera) -> retina.Clip {
+    let (s, c) = std.f32.sin_cos(l.rot)
+    let hw = l.w * 0.5
+    let hh = l.h * 0.5
+    // Italic and script glyphs overhang their box, so text gets a margin of its size.
+    let grow = if l.kind is .Text { l.size * 0.6 } else { shadow_reach(l) * 1.6 }
+    let ex = (std.f32.abs(c) * hw + std.f32.abs(s) * hh + grow) * cam.scale + 2.0
+    let ey = (std.f32.abs(s) * hw + std.f32.abs(c) * hh + grow) * cam.scale + 2.0
+    let cx = (l.x + hw) * cam.scale + cam.ox
+    let cy = (l.y + hh) * cam.scale + cam.oy
+    retina.Clip {
+        x0: std.f32.floor(cx - ex).to_i64(), y0: std.f32.floor(cy - ey).to_i64()
+        x1: std.f32.ceil(cx + ex).to_i64(), y1: std.f32.ceil(cy + ey).to_i64()
+    }
+}
+
+priv fn shadow_reach(l: retina.Layer) -> f32 { l.shadow * std.f32.min(l.w, l.h) * 0.22 }
+
+priv fn text_mask(l: retina.Layer, assets: retina.Assets, cam: retina.Camera, clip: retina.Clip) -> Option<retina.Mask> {
+    let .Some(fi) = assets.face(l.font) else { return .None }
+    if clip.is_empty() { return .None }
+    let lay = retina.lay_out(assets.faces[fi], l.text, l.size, l.w, l.leading, l.tracking, l.align)
+    let r = retina.Raster.new((clip.x1 - clip.x0).to_u64(), (clip.y1 - clip.y0).to_u64())
+    let (s, c) = std.f32.sin_cos(l.rot)
+    let k = l.size / assets.faces[fi].upem
+    let sc = cam.scale
+    let cx = (l.x + l.w * 0.5) * sc + cam.ox - clip.x0.to_f32()
+    let cy = (l.y + l.h * 0.5) * sc + cam.oy - clip.y0.to_f32()
+    let segs: Vec<retina.Seg> = []
+    for g in lay.glyphs {
+        segs.clear()
+        assets.faces[fi].outline(g.glyph, mut segs)
+        let gx = g.x - l.w * 0.5
+        let gy = g.y - l.h * 0.5
+        for q in segs {
+            let ax = (gx + q.ax * k) * sc
+            let ay = (gy - q.ay * k) * sc
+            let bx = (gx + q.bx * k) * sc
+            let by = (gy - q.by * k) * sc
+            if q.curve {
+                let qx = (gx + q.cx * k) * sc
+                let qy = (gy - q.cy * k) * sc
+                r.quad(ax * c - ay * s + cx, ax * s + ay * c + cy, qx * c - qy * s + cx, qx * s + qy * c + cy, bx * c - by * s + cx, bx * s + by * c + cy)
+            } else {
+                r.line(ax * c - ay * s + cx, ax * s + ay * c + cy, bx * c - by * s + cx, bx * s + by * c + cy)
+            }
+        }
+    }
+    .Some(r.finish(clip.x0, clip.y0))
+}
+
+priv fn ready(l: retina.Layer, assets: retina.Assets, cam: retina.Camera, bounds: retina.Clip) -> Option<Ready> {
+    if l.hidden || l.opacity <= 0.0 || l.w <= 0.0 || l.h <= 0.0 { return .None }
+    let clip = layer_clip(l, cam).meet(bounds)
+    if clip.is_empty() { return .None }
+    let (sin, cos) = std.f32.sin_cos(l.rot)
+    let hw = l.w * 0.5 * cam.scale
+    let hh = l.h * 0.5 * cam.scale
+    let r = Ready {
+        kind: l.kind, clip, hw, hh, cos, sin
+        cx: (l.x + l.w * 0.5) * cam.scale + cam.ox, cy: (l.y + l.h * 0.5) * cam.scale + cam.oy
+        radius: std.f32.min(l.radius * cam.scale, std.f32.min(hw, hh))
+        alpha: std.f32.clamp(l.opacity, 0.0, 1.0), shadow: shadow_reach(l) * cam.scale
+        fill: paint_of(l.fill, hw, hh), mask: .None
+        pic: 0, level: 0, su: 0.0, sv: 0.0, tu: 0.0, tv: 0.0
+        graded: false, curve: [], sat: 1.0, vignette: 0.0
+    }
+    match l.kind {
+        .Text => {
+            r.mask = text_mask(l, assets, cam, clip)
+            if r.mask is .None { return .None }
+        }
+        .Image => {
+            let .Some(pi) = assets.picture(l.blob) else { return .None }
+            let full_w = assets.pictures[pi].levels[0].w.to_f32()
+            let full_h = assets.pictures[pi].levels[0].h.to_f32()
+            // Cover the frame: the picture's shorter side fits, and `zoom` closes in from there.
+            let k = std.f32.max(l.w / full_w, l.h / full_h) * std.f32.max(l.zoom, 1.0) * cam.scale
+            let lvl: u64 = 0
+            let shrink = k
+            while shrink < 0.6 && lvl + 1 < assets.pictures[pi].levels.len() { shrink *= 2.0; lvl += 1 }
+            let iw = assets.pictures[pi].levels[lvl].w.to_f32()
+            let ih = assets.pictures[pi].levels[lvl].h.to_f32()
+            r.pic = pi
+            r.level = lvl
+            r.su = iw / (full_w * k)
+            r.sv = ih / (full_h * k)
+            r.tu = iw * 0.5 + l.pan_x * std.f32.max(iw * 0.5 - hw * r.su, 0.0) - 0.5
+            r.tv = ih * 0.5 + l.pan_y * std.f32.max(ih * 0.5 - hh * r.sv, 0.0) - 0.5
+            r.graded = !(l.adjust == retina.Adjust {})
+            if r.graded {
+                r.curve = retina.tone_curves(l.adjust)
+                r.sat = 1.0 + l.adjust.saturation
+                r.vignette = l.adjust.vignette
+            }
+        }
+        _ => {}
+    }
+    .Some(move r)
+}
+
+/// Signed distance to a rounded box, negative inside.
+@inline(always)
+priv fn box_dist(lx: f32, ly: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = std.f32.abs(lx) - hw + r
+    let qy = std.f32.abs(ly) - hh + r
+    if qx > 0.0 && qy > 0.0 { return std.f32.sqrt(qx * qx + qy * qy) - r }
+    (if qx > qy { qx } else { qy }) - r
+}
+
+@inline(always)
+priv fn ellipse_dist(lx: f32, ly: f32, hw: f32, hh: f32) -> f32 {
+    let nx = lx / hw
+    let ny = ly / hh
+    let k0 = std.f32.sqrt(nx * nx + ny * ny)
+    if k0 < 0.0001 { return 0.0 - hw }
+    let gx = nx / hw
+    let gy = ny / hh
+    k0 * (k0 - 1.0) / std.f32.sqrt(gx * gx + gy * gy)
+}
+
+@inline(always)
+priv fn mix8(mut px: u8, c: f32, a: f32) {
+    let d = px.to_f32()
+    px = (d + (c - d) * a + 0.5).to_u8()
+}
+
+/// Draws rows `y0..` of the frame into `out`, which starts at pixel `(bounds.x0, y0)`.
+priv fn band(layers: [Ready], assets: retina.Assets, bg: Paint, page: retina.Clip, bcx: f32, bcy: f32, bounds: retina.Clip, y0: i64, mut out: [u8]) {
+    let w = (bounds.x1 - bounds.x0).to_u64()
+    let rows = out.len() / (w * 4)
+    let i: u64 = 0
+    for ry in 0..rows {
+        let y = y0 + ry.to_i64()
+        for rx in 0..w {
+            let x = bounds.x0 + rx.to_i64()
+            if x >= page.x0 && x < page.x1 && y >= page.y0 && y < page.y1 {
+                let t = if bg.gradient { ramp(bg, x.to_f32() + 0.5 - bcx, y.to_f32() + 0.5 - bcy) } else { 0.0 }
+                out[i] = (bg.r + (bg.r2 - bg.r) * t + 0.5).to_u8()
+                out[i + 1] = (bg.g + (bg.g2 - bg.g) * t + 0.5).to_u8()
+                out[i + 2] = (bg.b + (bg.b2 - bg.b) * t + 0.5).to_u8()
+                out[i + 3] = 255
+            } else {
+                out[i] = 0
+                out[i + 1] = 0
+                out[i + 2] = 0
+                out[i + 3] = 0
+            }
+            i += 4
+        }
+    }
+    let whole = retina.Clip { x0: bounds.x0, y0, x1: bounds.x1, y1: y0 + rows.to_i64() }
+    for li in 0..layers.len() {
+        let c = layers[li].clip.meet(whole).meet(page)
+        if !c.is_empty() { draw_layer(layers[li], assets, c, bounds.x0, y0, w, mut out) }
+    }
+}
+
+@inline(always)
+priv fn ramp(p: Paint, lx: f32, ly: f32) -> f32 { std.f32.clamp(0.5 + lx * p.dx + ly * p.dy, 0.0, 1.0) }
+
+priv fn draw_layer(l: Ready, assets: retina.Assets, c: retina.Clip, ox: i64, oy: i64, w: u64, mut out: [u8]) {
+    let is_image = l.kind is .Image
+    let is_oval = l.kind is .Ellipse
+    let drop = l.shadow * 0.45
+    for y in c.y0..c.y1 {
+        let dy = y.to_f32() + 0.5 - l.cy
+        let at = ((y - oy).to_u64() * w + (c.x0 - ox).to_u64()) * 4
+        for x in c.x0..c.x1 {
+            let i = at
+            at += 4
+            let dx = x.to_f32() + 0.5 - l.cx
+            let lx = dx * l.cos + dy * l.sin
+            let ly = dy * l.cos - dx * l.sin
+            if l.mask is .Some(m) {
+                let cov = m.px[(y - m.y).to_u64() * m.w + (x - m.x).to_u64()]
+                if cov == 0 { continue }
+                let a = cov.to_f32() * 0.003921569 * l.alpha
+                let t = if l.fill.gradient { ramp(l.fill, lx, ly) } else { 0.0 }
+                mix8(mut out[i], l.fill.r + (l.fill.r2 - l.fill.r) * t, a)
+                mix8(mut out[i + 1], l.fill.g + (l.fill.g2 - l.fill.g) * t, a)
+                mix8(mut out[i + 2], l.fill.b + (l.fill.b2 - l.fill.b) * t, a)
+                continue
+            }
+            let dist = if is_oval { ellipse_dist(lx, ly, l.hw, l.hh) } else { box_dist(lx, ly, l.hw, l.hh, l.radius) }
+            let cov = std.f32.clamp(0.5 - dist, 0.0, 1.0)
+            if l.shadow > 0.0 && cov < 1.0 {
+                // The light is above the page, so the shadow falls down whatever the layer's angle.
+                let sx = dx * l.cos + (dy - drop) * l.sin
+                let sy = (dy - drop) * l.cos - dx * l.sin
+                let sd = if is_oval { ellipse_dist(sx, sy, l.hw, l.hh) } else { box_dist(sx, sy, l.hw, l.hh, l.radius + l.shadow * 0.3) }
+                let q = 1.0 - std.f32.smoothstep(0.0 - l.shadow, l.shadow, sd)
+                let sa = q * q * 0.42 * l.alpha
+                mix8(mut out[i], 10.0, sa)
+                mix8(mut out[i + 1], 12.0, sa)
+                mix8(mut out[i + 2], 20.0, sa)
+            }
+            if cov <= 0.0 { continue }
+            let a = cov * l.alpha
+            if is_image {
+                let (r, g, b, pa) = sample(assets.pictures[l.pic].levels[l.level], assets.pictures[l.pic].opaque, lx * l.su + l.tu, ly * l.sv + l.tv)
+                if l.graded {
+                    r = l.curve[(r + 0.5).to_u8()].to_f32()
+                    g = l.curve[256 + (g + 0.5).to_u8().to_u64()].to_f32()
+                    b = l.curve[512 + (b + 0.5).to_u8().to_u64()].to_f32()
+                    let luma = r * 0.2126 + g * 0.7152 + b * 0.0722
+                    let nx = lx / l.hw
+                    let ny = ly / l.hh
+                    let far = (nx * nx + ny * ny) * 0.5
+                    let shade = 1.0 - l.vignette * far * far * 0.85
+                    r = std.f32.clamp((luma + (r - luma) * l.sat) * shade, 0.0, 255.0)
+                    g = std.f32.clamp((luma + (g - luma) * l.sat) * shade, 0.0, 255.0)
+                    b = std.f32.clamp((luma + (b - luma) * l.sat) * shade, 0.0, 255.0)
+                }
+                let ia = a * pa
+                mix8(mut out[i], r, ia)
+                mix8(mut out[i + 1], g, ia)
+                mix8(mut out[i + 2], b, ia)
+            } else {
+                let t = if l.fill.gradient { ramp(l.fill, lx, ly) } else { 0.0 }
+                mix8(mut out[i], l.fill.r + (l.fill.r2 - l.fill.r) * t, a)
+                mix8(mut out[i + 1], l.fill.g + (l.fill.g2 - l.fill.g) * t, a)
+                mix8(mut out[i + 2], l.fill.b + (l.fill.b2 - l.fill.b) * t, a)
+            }
+        }
+    }
+}
+
+/// Bilinear sample at texel centre coordinates, clamped at the edges: `(r, g, b, alpha 0..1)`.
+@inline(always)
+priv fn sample(img: image.Image, opaque: bool, u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let mx = (img.w - 1).to_f32()
+    let my = (img.h - 1).to_f32()
+    let cu = std.f32.clamp(u, 0.0, mx)
+    let cv = std.f32.clamp(v, 0.0, my)
+    let x0 = cu.to_u32().to_u64()
+    let y0 = cv.to_u32().to_u64()
+    let fx = cu - x0.to_f32()
+    let fy = cv - y0.to_f32()
+    let row = img.w.to_u64() * 4
+    let a = y0 * row + x0 * 4
+    let b = if x0 + 1 < img.w.to_u64() { a + 4 } else { a }
+    let down: u64 = if y0 + 1 < img.h.to_u64() { row } else { 0 }
+    let c = a + down
+    let d = b + down
+    let wa = (1.0 - fx) * (1.0 - fy)
+    let wb = fx * (1.0 - fy)
+    let wc = (1.0 - fx) * fy
+    let wd = fx * fy
+    let p = img.pixels.view_of()
+    let pa: f32 = 1.0
+    if !opaque {
+        wa *= p[a + 3].to_f32()
+        wb *= p[b + 3].to_f32()
+        wc *= p[c + 3].to_f32()
+        wd *= p[d + 3].to_f32()
+        let sum = wa + wb + wc + wd
+        if sum <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+        pa = sum / 255.0
+        wa /= sum
+        wb /= sum
+        wc /= sum
+        wd /= sum
+    }
+    (
+        p[a].to_f32() * wa + p[b].to_f32() * wb + p[c].to_f32() * wc + p[d].to_f32() * wd,
+        p[a + 1].to_f32() * wa + p[b + 1].to_f32() * wb + p[c + 1].to_f32() * wc + p[d + 1].to_f32() * wd,
+        p[a + 2].to_f32() * wa + p[b + 2].to_f32() * wb + p[c + 2].to_f32() * wc + p[d + 2].to_f32() * wd,
+        pa,
+    )
+}
+
+/// Draws the part of `doc` inside `bounds`, clear outside the artboard. `out` is resized to fit.
+pub fn render(doc: retina.Doc, assets: retina.Assets, cam: retina.Camera, bounds: retina.Clip, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    out.clear()
+    if bounds.is_empty() { return }
+    let w = (bounds.x1 - bounds.x0).to_u64()
+    let h = (bounds.y1 - bounds.y0).to_u64()
+    for _i in 0..w * h * 4 { out.push(0) }
+    let layers: Vec<Ready> = []
+    for l in doc.layers {
+        if ready(l, assets, cam, bounds) is .Some(r) { layers.push(move r) }
+    }
+    let page = retina.Clip {
+        x0: std.f32.round(cam.ox).to_i64(), y0: std.f32.round(cam.oy).to_i64()
+        x1: std.f32.round(cam.ox + doc.w * cam.scale).to_i64(), y1: std.f32.round(cam.oy + doc.h * cam.scale).to_i64()
+    }
+    let hw = doc.w * 0.5 * cam.scale
+    let hh = doc.h * 0.5 * cam.scale
+    let bg = paint_of(doc.bg, hw, hh)
+    let tall: u64 = 32
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), w * 4 * tall, { i: u64, mut part: [u8] =>
+        band(layers, assets, bg, page, cam.ox + hw, cam.oy + hh, bounds, bounds.y0 + (i * tall).to_i64(), mut part)
+    })
+}
+
+/// The whole artboard at `scale`, for exports and thumbnails.
+pub fn render_page(doc: retina.Doc, assets: retina.Assets, scale: f32) -> image.Image needs { std.tasks.Tasks } {
+    let w = std.f32.max(std.f32.round(doc.w * scale), 1.0)
+    let h = std.f32.max(std.f32.round(doc.h * scale), 1.0)
+    let px: Vec<u8> = []
+    let bounds = retina.Clip { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() }
+    retina.render(doc, assets, retina.Camera { scale, ox: 0.0, oy: 0.0 }, bounds, mut px)
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+}

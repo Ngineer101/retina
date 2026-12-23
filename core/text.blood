@@ -1,0 +1,104 @@
+/// Text layout: wrapping, alignment, kerning and caret positions, in artboard units.
+namespace retina
+
+@derive(Copy)
+pub struct Placed { pub glyph: u64, pub x: f32, pub y: f32 }
+
+/// Where the caret sits before the character at byte offset `at`.
+@derive(Copy)
+pub struct Stop { pub at: u64, pub x: f32, pub line: u64 }
+
+pub struct Layout {
+    pub glyphs: Vec<retina.Placed>
+    pub stops: Vec<retina.Stop>
+    pub lines: u64
+    pub line_h: f32
+    pub height: f32
+}
+
+@derive(Copy)
+priv struct Unit { at: u64, ch: u32, glyph: u64, w: f32 }
+
+/// Lays `text` out in a box `w` wide. `y` in the result is each baseline, from the box's top.
+pub fn lay_out(face: retina.Face, text: str, size: f32, w: f32, leading: f32, tracking: f32, align: u8) -> retina.Layout {
+    let k = size / face.upem
+    let line_h = size * leading
+    let glyphs: Vec<retina.Placed> = []
+    let stops: Vec<retina.Stop> = []
+    let units: Vec<Unit> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let dec = std.text.decode_char(text, at)
+        let g = face.glyph(dec.c)
+        units.push(Unit { at, ch: dec.c, glyph: g, w: if dec.c == '\n' { 0.0 } else { face.advance(g) * k + tracking * size } })
+        at += dec.len
+    }
+    // Kerning folds into the advance of the left glyph.
+    for i in 1..std.num.max(units.len(), 1) {
+        units[i - 1].w += face.kern(units[i - 1].glyph, units[i].glyph) * k
+    }
+    let box_h = (face.ascent - face.descent) * k
+    let base = (line_h - box_h) * 0.5 + face.ascent * k
+    let line: u64 = 0
+    let i: u64 = 0
+    let n = units.len()
+    loop {
+        // One line: break at the last space that fits, or mid-word when a word is too long.
+        let j = i
+        let x: f32 = 0.0
+        let brk: Option<u64> = .None
+        while j < n && units[j].ch != '\n' {
+            if x + units[j].w > w + 0.01 && j > i && units[j].ch != ' ' {
+                if brk is .Some(b) { j = b }
+                break
+            }
+            x += units[j].w
+            j += 1
+            if units[j - 1].ch == ' ' { brk = .Some(j) }
+        }
+        let shown = j
+        while shown > i && units[shown - 1].ch == ' ' { shown -= 1 }
+        let line_w: f32 = 0.0
+        for u in i..shown { line_w += units[u].w }
+        if shown > i { line_w -= tracking * size }
+        let pen = match align { 1 => (w - line_w) * 0.5, 2 => w - line_w, _ => 0.0 }
+        let y = line.to_f32() * line_h + base
+        for u in i..j {
+            stops.push(retina.Stop { at: units[u].at, x: pen, line })
+            if units[u].ch != ' ' { glyphs.push(retina.Placed { glyph: units[u].glyph, x: pen, y }) }
+            pen += units[u].w
+        }
+        if j >= n {
+            stops.push(retina.Stop { at: text.len(), x: pen, line })
+            break
+        }
+        if units[j].ch == '\n' {
+            stops.push(retina.Stop { at: units[j].at, x: pen, line })
+            j += 1
+        }
+        i = j
+        line += 1
+    }
+    retina.Layout { glyphs, stops, lines: line + 1, line_h, height: (line + 1).to_f32() * line_h }
+}
+
+/// The byte offset whose caret is nearest a point in the text box.
+pub fn Layout.nearest(l: retina.Layout, x: f32, y: f32) -> u64 {
+    let row = std.num.min(std.f32.max(y / l.line_h, 0.0).to_u64(), l.lines - 1)
+    let best: u64 = 0
+    let dist = std.f32.INFINITY
+    for s in l.stops {
+        if s.line == row && std.f32.abs(s.x - x) < dist {
+            dist = std.f32.abs(s.x - x)
+            best = s.at
+        }
+    }
+    best
+}
+
+pub fn Layout.stop(l: retina.Layout, at: u64) -> retina.Stop {
+    // At a soft wrap the later line wins, which is where typing continues.
+    let hit = retina.Stop { at: 0, x: 0.0, line: 0 }
+    for s in l.stops { if s.at <= at { hit = s } }
+    hit
+}

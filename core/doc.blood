@@ -1,0 +1,133 @@
+/// The document model: an artboard and a flat, ordered list of layers. A `Doc` is a plain value,
+/// so a version in the history is just this struct as JSON.
+namespace retina
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Image, Text, Rect, Ellipse }
+
+/// `a` alone is a solid colour; with `gradient`, `a` runs to `b` along `angle` degrees.
+/// Colours are `0xRRGGBB`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Fill {
+    pub a: u32 = 0x14161a
+    pub b: u32 = 0x0a6cff
+    pub gradient: bool = false
+    pub angle: f32 = 90.0
+}
+
+/// Non-destructive colour adjustments. Every field is `-1..1` and `0` changes nothing.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Adjust {
+    pub exposure: f32 = 0.0
+    pub contrast: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub warmth: f32 = 0.0
+    pub tint: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub fade: f32 = 0.0
+    pub vignette: f32 = 0.0
+}
+
+/// One layer. `x`/`y`/`w`/`h` are the unrotated box in artboard units; `rot` turns it about its
+/// centre, clockwise, in radians.
+@derive(Eq, Show, std.Json)
+pub struct Layer {
+    pub id: u64
+    pub kind: retina.Kind
+    pub name: str
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 100.0
+    pub h: f32 = 100.0
+    pub rot: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub hidden: bool = false
+    pub locked: bool = false
+    pub radius: f32 = 0.0
+    pub shadow: f32 = 0.0
+    pub fill: retina.Fill = retina.Fill {}
+    /// Image layers: the content hash of the original file, and how it sits in its frame.
+    pub blob: str = ""
+    pub zoom: f32 = 1.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub adjust: retina.Adjust = retina.Adjust {}
+    /// Text layers.
+    pub text: str = ""
+    pub font: str = "Poppins SemiBold"
+    pub size: f32 = 96.0
+    pub leading: f32 = 1.1
+    pub tracking: f32 = 0.0
+    pub align: u8 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Doc {
+    pub w: f32
+    pub h: f32
+    pub bg: retina.Fill
+    pub layers: Vec<retina.Layer>
+    pub next_id: u64 = 1
+}
+
+pub fn Doc.new(w: f32, h: f32) -> retina.Doc {
+    retina.Doc { w, h, bg: retina.Fill { a: 0xffffff, b: 0xdfe4ea }, layers: [], next_id: 1 }
+}
+
+/// Adds a layer on top and returns its id.
+pub fn Doc.add(mut d: retina.Doc, move l: retina.Layer) -> u64 {
+    let id = d.next_id
+    l.id = id
+    d.next_id += 1
+    d.layers.push(move l)
+    id
+}
+
+pub fn Doc.index_of(d: retina.Doc, id: u64) -> Option<u64> {
+    for i in 0..d.layers.len() {
+        if d.layers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Moves the layer at `from` so it ends up at `to` in the paint order.
+pub fn Doc.reorder(mut d: retina.Doc, from: u64, to: u64) {
+    let n = d.layers.len()
+    if from >= n || to >= n || from == to { return }
+    let i = from
+    while i < to {
+        d.layers.swap(i, i + 1)
+        i += 1
+    }
+    while i > to {
+        d.layers.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Whether an artboard point lies in the layer's rotated box, grown by `slop`.
+pub fn Layer.contains(l: retina.Layer, px: f32, py: f32, slop: f32) -> bool {
+    let (lx, ly) = l.to_local(px, py)
+    std.f32.abs(lx) <= l.w * 0.5 + slop && std.f32.abs(ly) <= l.h * 0.5 + slop
+}
+
+/// An artboard point relative to the layer's centre, in its unrotated frame.
+pub fn Layer.to_local(l: retina.Layer, px: f32, py: f32) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(l.rot)
+    let dx = px - (l.x + l.w * 0.5)
+    let dy = py - (l.y + l.h * 0.5)
+    (dx * c + dy * s, dy * c - dx * s)
+}
+
+/// The topmost visible, unlocked layer under a point.
+pub fn Doc.hit(d: retina.Doc, px: f32, py: f32, slop: f32) -> Option<u64> {
+    let i = d.layers.len()
+    while i > 0 {
+        i -= 1
+        if !d.layers[i].hidden && !d.layers[i].locked && d.layers[i].contains(px, py, slop) {
+            return .Some(d.layers[i].id)
+        }
+    }
+    .None
+}

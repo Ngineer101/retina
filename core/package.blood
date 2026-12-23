@@ -1,0 +1,8 @@
+/// Retina's engine: documents, text, the compositor and version history. No UI, so it can be
+/// tested without a window.
+Package {
+    name: "retina.core"
+    caps: [.Fs, .Clock, .Env, .Scheduler]
+    test_caps: [.Fs, .Clock, .Env, .Stdio, .Process, .Scheduler, .Random]
+    deps: [Dep { name: "image", source: .Blood }]
+}

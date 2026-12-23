@@ -1,0 +1,245 @@
+/// Version history, stored the way git stores it: every document and image is a file named by the
+/// hash of its contents, and a version is a small object naming its document and its parent.
+/// Nothing is ever overwritten, so nothing the person made can be lost by an edit.
+///
+/// ```text
+/// <root>/<design>/objects/ab/cdef...   documents, versions and original images
+/// <root>/<design>/refs.json            where each line of history ends, and where we are
+/// ```
+namespace retina
+
+/// One saved moment.
+@derive(Eq, Show, std.Json)
+pub struct Version {
+    pub parent: str
+    pub doc: str
+    /// What changed, in the person's terms: "Moved Title".
+    pub action: str
+    pub time_ms: u64
+}
+
+/// A named line of history. A `quiet` one holds edits that were undone and then built over.
+@derive(Eq, Show, std.Json)
+pub struct Fork {
+    pub name: str
+    pub tip: str
+    pub quiet: bool = false
+}
+
+/// A name someone gave a version.
+@derive(Eq, Show, std.Json)
+pub struct Mark { pub version: str, pub name: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Refs {
+    pub title: str
+    pub head: str
+    pub on: u64
+    pub forks: Vec<retina.Fork>
+    pub marks: Vec<retina.Mark> = []
+    pub touched_ms: u64 = 0
+}
+
+/// An open design's history.
+pub struct Repo {
+    pub dir: str
+    pub refs: retina.Refs
+    /// Set when the person walked back from the history panel, rather than with undo. Their next
+    /// edit then starts a named fork instead of setting the old edits aside.
+    pub browsing: bool = false
+}
+
+/// No design.
+pub fn Repo.none() -> retina.Repo { retina.Repo { dir: "", refs: retina.Refs { title: "", head: "", on: 0, forks: [] } } }
+
+/// A stored object is missing, or its contents no longer match its name.
+@derive(Eq, Show)
+pub struct Damaged { pub hash: str }
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+pub fn hash_of(bytes: [u8]) -> str {
+    let h = std.hash.blake3(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in h {
+        out.push_byte(HEX[(b >> 4).to_u64()])
+        out.push_byte(HEX[(b & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Hashes reach the file system as paths, so only a real hash may become one.
+priv fn is_hash(h: str) -> bool {
+    if h.len() != 64 { return false }
+    for i in 0..64u64 {
+        let c = h.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+pub fn put_object(dir: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = retina.hash_of(bytes)
+    let sub = "$dir/objects/${h[0..2]}"
+    let path = "$sub/${h[2..]}"
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.write_atomic(path, bytes)?
+    }
+    h
+}
+
+pub fn get_object(dir: str, h: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, retina.Damaged } {
+    if !is_hash(h) { fail retina.Damaged { hash: h.clone() } }
+    let bytes = std.sys.Fs.read("$dir/objects/${h[0..2]}/${h[2..]}")?
+    if retina.hash_of(bytes) != h { fail retina.Damaged { hash: h.clone() } }
+    bytes
+}
+
+priv fn save_refs(dir: str, refs: retina.Refs) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/refs.json", std.json.encode(refs))?
+}
+
+/// Starts a design in the empty or missing directory `dir`.
+pub fn Repo.create(dir: str, title: str, doc: retina.Doc) -> retina.Repo needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let now = now_ms()
+    let d = retina.put_object(dir, std.json.encode(doc))?
+    let v = retina.put_object(dir, std.json.encode(retina.Version { parent: "", doc: d, action: "Started", time_ms: now }))?
+    let refs = retina.Refs { title: title.clone(), head: v.clone(), on: 0, forks: [retina.Fork { name: "Main", tip: v }], touched_ms: now }
+    save_refs(dir, refs)?
+    retina.Repo { dir: dir.clone(), refs }
+}
+
+pub fn Repo.open(dir: str) -> retina.Repo needs { std.sys.Fs } fails { std.sys.IoError, retina.Damaged, std.Malformed, std.json.Bad } {
+    let refs = std.json.decode<retina.Refs>(std.sys.Fs.read_text("$dir/refs.json")?)?
+    if refs.on >= refs.forks.len() { fail retina.Damaged { hash: "refs" } }
+    retina.Repo { dir: dir.clone(), refs }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1000000 }
+
+pub fn Repo.version(r: retina.Repo, h: str) -> retina.Version needs { std.sys.Fs } fails { std.sys.IoError, retina.Damaged, std.Malformed, std.json.Bad } {
+    std.json.decode<retina.Version>(std.text.from_utf8(retina.get_object(r.dir, h)?)?)?
+}
+
+pub fn Repo.doc_at(r: retina.Repo, h: str) -> retina.Doc needs { std.sys.Fs } fails { std.sys.IoError, retina.Damaged, std.Malformed, std.json.Bad } {
+    let v = r.version(h)?
+    std.json.decode<retina.Doc>(std.text.from_utf8(retina.get_object(r.dir, v.doc)?)?)?
+}
+
+/// Saves `doc` as a new version after the current one. Unchanged documents save nothing.
+///
+/// Editing from an old version never discards what came after it. If the person got there with
+/// undo, the later edits move to a quiet fork; if they chose the version in the history, the edit
+/// opens a new fork and the original line stays as it was.
+pub fn Repo.commit(mut r: retina.Repo, doc: retina.Doc, action: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, retina.Damaged, std.Malformed, std.json.Bad } {
+    let d = retina.put_object(r.dir, std.json.encode(doc))?
+    let head = r.version(r.refs.head)?
+    if head.doc == d { return false }
+    let now = now_ms()
+    let v = retina.put_object(r.dir, std.json.encode(retina.Version { parent: r.refs.head.clone(), doc: d, action: action.clone(), time_ms: now }))?
+    let next = r.refs.clone()
+    let on = next.on
+    if next.head != next.forks[on].tip {
+        if r.browsing {
+            let count: u64 = 0
+            for f in next.forks { if !f.quiet { count += 1 } }
+            next.forks.push(retina.Fork { name: "Fork $count", tip: v.clone() })
+            next.on = next.forks.len() - 1
+        } else {
+            let left = next.forks[on].tip.clone()
+            next.forks.push(retina.Fork { name: "Undone edits", tip: left, quiet: true })
+            next.forks[on].tip = v.clone()
+        }
+    } else {
+        next.forks[on].tip = v.clone()
+    }
+    next.head = v
+    next.touched_ms = now
+    save_refs(r.dir, next)?
+    r.refs = next
+    r.browsing = false
+    true
+}
+
+/// The versions on the way to `tip`, newest first, at most `limit`.
+pub fn Repo.line(r: retina.Repo, tip: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, retina.Damaged, std.Malformed, std.json.Bad } {
+    let out: Vec<str> = []
+    let at = tip.clone()
+    while !at.is_empty() && out.len() < limit {
+        let v = r.version(at)?
+        out.push(at)
+        at = v.parent
+    }
+    out
+}
+
+/// Steps back one version. `false` at the first.
+pub fn Repo.undo(mut r: retina.Repo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, retina.Damaged, std.Malformed, std.json.Bad } {
+    let v = r.version(r.refs.head)?
+    if v.parent.is_empty() { return false }
+    move_head(mut r, v.parent)?
+    true
+}
+
+/// Steps forward along the current fork. `false` at its end.
+pub fn Repo.redo(mut r: retina.Repo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, retina.Damaged, std.Malformed, std.json.Bad } {
+    let at = r.refs.forks[r.refs.on].tip.clone()
+    if at == r.refs.head { return false }
+    while !at.is_empty() {
+        let v = r.version(at)?
+        if v.parent == r.refs.head {
+            move_head(mut r, at)?
+            return true
+        }
+        at = v.parent
+    }
+    false
+}
+
+priv fn move_head(mut r: retina.Repo, h: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = r.refs.clone()
+    next.head = h.clone()
+    save_refs(r.dir, next)?
+    r.refs = next
+}
+
+/// Looks at version `h` on fork `on`, from the history panel.
+pub fn Repo.visit(mut r: retina.Repo, on: u64, h: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if on >= r.refs.forks.len() { return }
+    r.refs.on = on
+    move_head(mut r, h)?
+    r.browsing = h != r.refs.forks[on].tip
+}
+
+/// Starts a fork at the current version straight away, without waiting for an edit.
+pub fn Repo.fork(mut r: retina.Repo, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = r.refs.clone()
+    next.forks.push(retina.Fork { name: name.clone(), tip: next.head.clone() })
+    next.on = next.forks.len() - 1
+    save_refs(r.dir, next)?
+    r.refs = next
+    r.browsing = false
+}
+
+/// Names a version, renames it, or with an empty `name` takes its name away.
+pub fn Repo.mark(mut r: retina.Repo, h: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = r.refs.clone()
+    next.marks.retain { m => m.version != h }
+    if !name.trim().is_empty() { next.marks.push(retina.Mark { version: h.clone(), name: name.clone() }) }
+    save_refs(r.dir, next)?
+    r.refs = next
+}
+
+pub fn Repo.mark_of(r: retina.Repo, h: str) -> Option<str> {
+    for m in r.refs.marks { if m.version == h { return .Some(m.name.clone()) } }
+    .None
+}
+
+pub fn Repo.rename(mut r: retina.Repo, title: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = r.refs.clone()
+    next.title = title.clone()
+    save_refs(r.dir, next)?
+    r.refs = next
+}

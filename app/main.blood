@@ -1,0 +1,229 @@
+/// Retina: compose beautiful images, offline, with every version kept.
+namespace retina
+
+const FACES: [(str, str); 9] = [
+    ("Poppins", "Poppins-Regular"), ("Poppins SemiBold", "Poppins-SemiBold"), ("Instrument Serif", "InstrumentSerif-Regular")
+    ("Instrument Italic", "InstrumentSerif-Italic"), ("DM Serif Display", "DMSerifDisplay-Regular"), ("Bebas Neue", "BebasNeue-Regular")
+    ("Archivo Black", "ArchivoBlack-Regular"), ("Space Mono", "SpaceMono-Regular"), ("Pacifico", "Pacifico-Regular")
+]
+
+/// Fonts sit beside the program: in the app bundle, next to the binary, or in a source checkout.
+priv fn font_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    let me: str = std.sys.Process.self_path() ?? ""
+    let cut = me.rfind("/") ?? 0
+    for d in ["${me[0..cut]}/../Resources/fonts", "${me[0..cut]}/fonts", "${me[0..cut]}/assets/fonts", "assets/fonts"] {
+        if std.sys.Fs.exists("$d/Poppins-Regular.ttf") ?? false { return d.clone() }
+    }
+    ""
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    provide { ui.WindowHost, ui.desktop.Host.Live, ui.desktop.CredentialHost.Live, std.tasks.PoolTasks } { run() }
+}
+
+priv fn run() -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost } {
+    let dir = font_dir()
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("retina: can't find its fonts folder; keep assets/fonts beside the program")
+        return 1
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let root = std.sys.Env.var("RETINA_HOME") ?? (if std.os.target() is .MacOs { "$home/Library/Application Support/Retina" } else { "$home/.local/share/retina" })
+    let faces: Vec<retina.Face> = []
+    for (name, file) in FACES {
+        try { faces.push(retina.Face.parse(name, std.sys.Fs.read("$dir/$file.ttf")?)?) } catch { _ => {
+            std.sys.Stdio.eprintln("retina: $dir/$file.ttf is missing or damaged")
+            return 1
+        } }
+    }
+    let sh = ui.Window.open(1280.0, 820.0, "Retina", ui.tokens.Theme.Light, ui.SurfaceMode.Standard { min_w_pt: 880.0, min_h_pt: 600.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("retina: couldn't open a window")
+        return 2
+    }
+    for i in 0..FACES.len {
+        let (_, file) = FACES[i]
+        let _ = sh.font(ui.FACE_USER + i.to_u8(), "$dir/$file.ttf", 2)
+    }
+    let app = retina.App { root, assets: retina.Assets { faces, pictures: [] }, key: retina.load_key() }
+    app.load_recents()
+    app.now_ms = std.sys.Clock.wall().ns.to_u64() / 1000000
+    let w = ui.Scene.open<retina.Msg>(512, 1280.0, 820.0)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let text = ui.OutlineText { advance: 8.5 }
+    // Images named on the command line open as a new design the size of the first.
+    let first = ui.Cmds.new<retina.Msg>()
+    let n: u64 = 0
+    while std.sys.Env.arg(n) is .Some(path) {
+        n += 1
+        if !app.editing() {
+            let img: Option<image.Image> = try retina.load_picture(std.sys.Fs.read(path) ?? [])
+            let (dw, dh) = match img { .Some(m) => (m.w.to_f32(), m.h.to_f32()), .None => (1080.0f32, 1080.0f32) }
+            let grow = std.f32.max(1080.0 / std.f32.max(dw, dh), 1.0)
+            first = retina.update(mut app, .New { w: std.f32.round(dw * grow), h: std.f32.round(dh * grow) }, move first)
+        }
+        app.place_file(path, mut first)
+    }
+    let paint = retina.Painter {}
+    let start = ui.dispatch_prepare(mut w)
+    first.drain { move e => start.push(move e) }
+    ui.dispatch_commit(mut w, move start)
+    let open = true
+    let busy = true
+    while open {
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
+route(mut sh, if busy { 0 } else { 12 }, mut into, mut w, mut app, text)
+        }
+        if !open { break }
+        busy = paint.refresh(mut app, mut sh, mut w)
+        let kind = w.step_host_with(app, mut sh) { a, mut v => draw(a, mut v) }
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+    }
+    sh.close()
+    0
+}
+
+/// Handles waiting input; `false` when the window should close. The same loop as
+/// `ui.Window.poll_inputs_with`, written out because `update` uses the file system and other
+/// services, which that function's callback can't.
+priv fn route(mut sh: ui.Window, wait_ms: u64, mut ev: [ui.engine.HostEvent], mut w: ui.Scene<retina.Msg>, mut app: retina.App, text: ui.OutlineText) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost } {
+    if w.quit { return false }
+    let n = sh.poll_window(wait_ms, mut ev, mut w, text)
+    for i in 0..n {
+        let (drv, pump) = ui.engine.RouteDriver.begin_step(mut sh, ev[i], mut w)
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => {
+                    draw(app, mut w.draft)
+                    let (next_d, next_p) = ui.engine.RouteDriver.after_step_draw(move drv, mut sh, mut w)
+                    drv = move next_d
+                    pump = move next_p
+                }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut w)
+                    let done = retina.update(mut app, move msg, move sink)
+                    ui.dispatch_commit(mut w, move done)
+                    pump = .Draw
+                }
+            }
+        }
+        if !drv.alive() { return false }
+    }
+    true
+}
+
+/// Keeps the pictures on the GPU in step with the document.
+pub struct Painter {
+    doc: retina.Doc = retina.Doc.new(1.0, 1.0)
+    cam: retina.Camera = retina.Camera { scale: 0.0, ox: 0.0, oy: 0.0 }
+    dir: str = ""
+    vw: f32 = 0.0
+    vh: f32 = 0.0
+    pictures: u64 = 0
+    /// The last drawing was at reduced resolution to keep up with the hand.
+    rough: bool = false
+    /// How long a full-resolution drawing takes, in nanoseconds.
+    cost: u64 = 0
+    px: Vec<u8> = []
+}
+
+/// Redraws what changed. `true` when more work is waiting for the next frame.
+fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, mut w: ui.Scene<retina.Msg>) -> bool
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let size = w.vp()
+    if size.w != a.vw || size.h != a.vh {
+        a.vw = size.w
+        a.vh = size.h
+        if a.editing() && a.fitted { a.fit() }
+        w.invalidate()
+    }
+    let moving = !(a.grab is .None)
+    if a.editing() {
+        let same = p.dir == a.repo.dir && p.cam == a.cam && p.vw == a.vw && p.vh == a.vh && p.pictures == a.assets.pictures.len() && p.doc == a.doc
+        if !same || (p.rough && !moving) {
+            let dpr = std.f32.max(sh.pixel_size().w.to_f32() / a.vw, 1.0)
+            // Past one frame's budget, draw smaller while the hand is moving and sharpen on release.
+            let rough = moving && p.cost > 14000000
+            let q = if rough { dpr * 0.5 } else { dpr }
+            let k = a.cam.scale * q
+            // Only the part of the page that shows, in whole pixels.
+            let x0 = std.f32.floor(std.f32.max(0.0 - a.cam.ox * q, 0.0))
+            let y0 = std.f32.floor(std.f32.max(0.0 - a.cam.oy * q, 0.0))
+            let x1 = std.f32.ceil(std.f32.min(a.doc.w * k, (a.vw - a.cam.ox) * q))
+            let y1 = std.f32.ceil(std.f32.min(a.doc.h * k, (a.vh - a.cam.oy) * q))
+            if x1 > x0 && y1 > y0 {
+                let began = std.sys.Clock.now()
+                retina.render(a.doc, a.assets, retina.Camera { scale: k, ox: 0.0, oy: 0.0 }, retina.Clip { x0: x0.to_i64(), y0: y0.to_i64(), x1: x1.to_i64(), y1: y1.to_i64() }, mut p.px)
+                if !rough { p.cost = std.sys.Clock.now() - began }
+                a.shot = sh.replace_image(a.shot, p.px, (x1 - x0).to_u64(), (y1 - y0).to_u64())
+                a.shot_x = x0 / k
+                a.shot_y = y0 / k
+                a.shot_w = (x1 - x0) / k
+                a.shot_h = (y1 - y0) / k
+            }
+            p.rough = rough
+            p.doc = a.doc.clone()
+            p.dir = a.repo.dir.clone()
+            p.cam = a.cam
+            p.vw = a.vw
+            p.vh = a.vh
+            p.pictures = a.assets.pictures.len()
+            w.invalidate()
+        }
+        if moving || !a.history { return false }
+        let (from, to) = a.film_range()
+        for i in from..to {
+            if !a.has_thumb(a.line[i]) {
+                make_thumb(mut a, mut sh, a.repo.dir.clone(), a.line[i].clone())
+                w.invalidate()
+                return true
+            }
+        }
+        return false
+    }
+    p.dir = ""
+    for i in 0..std.num.min(a.recents.len(), 40) {
+        if !a.has_thumb(a.recents[i].head) {
+            make_thumb(mut a, mut sh, a.recents[i].dir.clone(), a.recents[i].head.clone())
+            a.assets.pictures = []
+            w.invalidate()
+            return true
+        }
+    }
+    false
+}
+
+/// Draws one version small. Kept on disk too, so the home screen never decodes full photos twice.
+priv fn make_thumb(mut a: retina.App, mut sh: ui.Window, dir: str, version: str)
+    needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks } {
+    let t = retina.Thumb { version: version.clone(), image: ui.ImageId.none(), w: 1.0, h: 1.0 }
+    let path = "$dir/thumbs/$version.png"
+    let img: Option<image.Image> = .None
+    try { img = .Some(image.decode(std.sys.Fs.read(path)?, image.Caps.default())?) } catch { _ => {} }
+    if img is .None {
+        try {
+            let repo = retina.Repo.open(dir)?
+            let doc = repo.doc_at(version)?
+            let _ = retina.load_assets(mut a.assets, dir, doc)
+            let small = retina.render_page(doc, a.assets, 360.0 / std.f32.max(doc.w, doc.h))
+            std.sys.Fs.make_dir_all("$dir/thumbs")?
+            std.sys.Fs.write_atomic(path, image.png_encode(small)?)?
+            img = .Some(small)
+        } catch { _ => {} }
+    }
+    if img is .Some(m) {
+        t.w = m.w.to_f32()
+        t.h = m.h.to_f32()
+        t.image = sh.upload_image(m.pixels, m.w.to_u64(), m.h.to_u64())
+    }
+    // A long session keeps the most recent few hundred.
+    if a.thumbs.len() > 300 {
+        let old: Option<retina.Thumb> = try a.thumbs.remove(0)
+        if old is .Some(o) { sh.release_image(o.image) }
+    }
+    a.thumbs.push(t)
+}

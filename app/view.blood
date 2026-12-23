@@ -1,0 +1,673 @@
+/// The window. The artwork is the interface: panels float over it and appear only when they apply.
+namespace retina
+
+const INK: u32 = 0x14161a
+const SOFT: u32 = 0x656b75
+const FAINT: u32 = 0xe4e6ea
+const BLUE: u32 = 0x0a6cff
+const SWATCHES: [u32; 14] = [0xffffff, 0xf4efe6, 0xc9cdd3, 0x14161a, 0xff5a4f, 0xff9f43, 0xffd166, 0x2fb67c, 0x19a7ce, 0x0a6cff, 0x5b4bdb, 0xb15ddb, 0xff7eb6, 0x6b4f3a]
+
+struct Size { name: str, note: str, w: f32, h: f32 }
+
+fn sizes() -> Vec<retina.Size> {
+    [
+        retina.Size { name: "Square", note: "1080 × 1080", w: 1080.0, h: 1080.0 },
+        retina.Size { name: "Portrait", note: "1080 × 1350", w: 1080.0, h: 1350.0 },
+        retina.Size { name: "Story", note: "1080 × 1920", w: 1080.0, h: 1920.0 },
+        retina.Size { name: "Wide", note: "1920 × 1080", w: 1920.0, h: 1080.0 },
+        retina.Size { name: "Banner", note: "1500 × 500", w: 1500.0, h: 500.0 },
+        retina.Size { name: "Poster", note: "2400 × 3200", w: 2400.0, h: 3200.0 },
+    ]
+}
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+priv fn type_of(mut v: ui.View<retina.Msg>, pt: f32, strong: bool, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(pt, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(ink(rgb)) })
+}
+
+priv fn card(mut v: ui.View<retina.Msg>, pad: f32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.all(pad), radius, corners: .Squircle, bg: .Some(ink(0xffffff)), border: .Some(ui.Color.from_rgb(0x0b1220, 0.06)), border_w: 1.0
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.12
+    })
+}
+
+/// Keeps presses between a panel's controls from reaching the canvas behind it.
+priv fn solid(mut v: ui.View<retina.Msg>) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } | .Wheel { .. } | .Move => .Take
+            _ => .Pass
+        }
+    }
+}
+
+/// A quiet square button holding an icon.
+priv fn tool(mut v: ui.View<retina.Msg>, key: str, name: str, which: retina.Icon, size: f32, on: bool, live: bool, move msg: retina.Msg) {
+    let style = v.style(ui.Style {
+        radius: 9.0, corners: .Squircle, bg: if on { .Some(ui.Color.from_rgb(INK, 0.09)) } else { .None }
+        hover_bg: if live { .Some(ui.Color.from_rgb(INK, 0.06)) } else { .None }, pressed_bg: .Some(ui.Color.from_rgb(INK, 0.12)), opacity: if live { 1.0 } else { 0.28 }
+    })
+    v.col(key, ui.Box { style, w: fixed(size), h: fixed(size), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(msg)
+        v.describe(0, name)
+        icon(mut v, "i", which, if size > 32.0 { 20.0 } else { 16.0 }, ink(INK))
+    }
+}
+
+priv fn choice(mut v: ui.View<retina.Msg>, key: str, label: str, on: bool, w: ui.Sizing, move msg: retina.Msg) {
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.05) })
+        hover_bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.09) }), color: .Some(ink(if on { 0xffffff } else { INK })), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
+    })
+    v.button_box(key, label, w, fixed(28.0), style, msg)
+}
+
+pub fn draw(a: retina.App, mut v: ui.View<retina.Msg>) {
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+    v.key(.Char { ch: 'd' }, ui.Mods { cmd: true }, .Duplicate)
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
+    v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .Open(.Export))
+    v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .ZoomFit)
+    v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .ZoomIn)
+    v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
+    v.key(.Char { ch: ']' }, ui.Mods { cmd: true }, .Reorder(.Up))
+    v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Reorder(.Down))
+    let root = v.style(ui.Style { bg: .Some(ink(0xeceef1)) })
+    v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
+        if a.editing() { editor(a, mut v) } else { home(a, mut v) }
+        if !a.toast.is_empty() { toast(a, mut v) }
+    }
+}
+
+priv fn toast(a: retina.App, mut v: ui.View<retina.Msg>) {
+    v.col("toast", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 0.0, top: 72.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let s = v.style(ui.Style {
+            pad: ui.Insets.xy(16.0, 10.0), radius: 12.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.94))
+            fade_enter: true, fade_exit: true, shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.2
+        })
+        v.row("bubble", ui.Box { style: s, w: .Hug, h: .Hug }) { mut v =>
+            let words = type_of(mut v, 13.0, false, 0xffffff)
+            v.text("message", a.toast, words)
+        }
+    }
+}
+
+priv fn ago(then: u64, now: u64) -> str {
+    let m = if now > then { (now - then) / 60000 } else { 0 }
+    if m < 1 { return "Just now" }
+    if m < 60 { return "$m min ago" }
+    if m < 1440 { return "${m / 60} h ago" }
+    if m < 2880 { return "Yesterday" }
+    "${m / 1440} days ago"
+}
+
+priv fn home(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let wide = std.f32.min(v.vw - 96.0, 1060.0)
+    let page = v.style(ui.Style { pad: ui.Insets { left: (v.vw - wide) * 0.5, top: 64.0, right: 0.0, bottom: 48.0 } })
+    v.scroll("home", ui.Box { style: page, w: .Fill, h: .Fill, gap: 28.0 }) { mut v =>
+        let title = type_of(mut v, 34.0, true, INK)
+        v.text("title", "Start something beautiful", title)
+        v.row("sizes", ui.Box { w: fixed(wide), h: .Hug, gap: 14.0 }) { mut v =>
+            let all = sizes()
+            for i in 0..all.len() {
+                let s = v.style(ui.Style {
+                    radius: 16.0, corners: .Squircle, bg: .Some(ink(0xffffff)), hover_bg: .Some(ink(0xfafbfc)), pad: ui.Insets.all(14.0)
+                    shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: 0.06
+                })
+                v.col_ix(i, ui.Box { style: s, w: .Fill, h: fixed(158.0), align: .Center, gap: 3.0 }) { mut v =>
+                    v.on_click(.New { w: all[i].w, h: all[i].h })
+                    v.describe(0, "New ${all[i].name} design")
+                    v.col("shape", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        let k = std.f32.min(78.0 / all[i].w, 78.0 / all[i].h)
+                        let p = v.style(ui.Style { radius: 5.0, bg: .Some(ink(0xe9f0ff)), border: .Some(ui.Color.from_rgb(BLUE, 0.55)), border_w: 1.5 })
+                        v.rect("page", ui.Box { style: p, w: fixed(all[i].w * k), h: fixed(all[i].h * k) })
+                    }
+                    let n = type_of(mut v, 13.0, true, INK)
+                    v.text("name", all[i].name, n)
+                    let q = type_of(mut v, 11.5, false, SOFT)
+                    v.text("note", all[i].note, q)
+                }
+            }
+        }
+        if !a.recents.is_empty() {
+            let h = type_of(mut v, 17.0, true, INK)
+            v.text("recent", "Recent", h)
+            let across = std.num.max((wide / 214.0).to_u64(), 1)
+            let row: u64 = 0
+            while row * across < a.recents.len() {
+                v.row_ix(row, ui.Box { w: fixed(wide), h: .Hug, gap: 18.0 }) { mut v =>
+                    for i in row * across..std.num.min((row + 1) * across, a.recents.len()) {
+                        let s = v.style(ui.Style { radius: 14.0, corners: .Squircle, hover_bg: .Some(ui.Color.from_rgb(INK, 0.04)), pad: ui.Insets.all(8.0) })
+                        v.col_ix(i, ui.Box { style: s, w: fixed(196.0), h: .Hug, gap: 4.0 }) { mut v =>
+                            v.on_click(.OpenDesign(a.recents[i].dir.clone()))
+                            v.describe(0, "Open ${a.recents[i].title}")
+                            v.col("frame", ui.Box { w: .Fill, h: fixed(180.0), align: .Center, justify: .Center }) { mut v => thumb(a, mut v, a.recents[i].head, 180.0, 180.0) }
+                            let n = type_of(mut v, 13.0, true, INK)
+                            v.text("name", a.recents[i].title, n)
+                            let q = type_of(mut v, 11.5, false, SOFT)
+                            v.text("when", ago(a.recents[i].touched_ms, a.now_ms), q)
+                        }
+                    }
+                }
+                row += 1
+            }
+        }
+    }
+}
+
+/// A version's picture, fitted in `w` by `h`; a quiet placeholder until it is drawn.
+priv fn thumb(a: retina.App, mut v: ui.View<retina.Msg>, version: str, w: f32, h: f32) {
+    for t in a.thumbs {
+        if t.version == version && !t.image.is_none() {
+            let k = std.f32.min(w / t.w, h / t.h)
+            let s = v.style(ui.Style { bg: .Some(ink(0xffffff)), border: .Some(ui.Color.from_rgb(INK, 0.12)), border_w: 1.0 })
+            v.col("mat", ui.Box { style: s, w: fixed(t.w * k + 2.0), h: fixed(t.h * k + 2.0), pad: ui.Insets.all(1.0) }) { mut v => v.image("thumb", ui.Size { w: t.w * k, h: t.h * k }, t.image) }
+            return
+        }
+    }
+    let s = v.style(ui.Style { radius: 6.0, bg: .Some(ink(FAINT)) })
+    v.rect("thumb", ui.Box { style: s, w: fixed(std.f32.min(w, h) * 0.8), h: fixed(std.f32.min(w, h) * 0.8) })
+}
+
+priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
+    v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let base = v.style(ui.Style { bg: .Some(ink(0xeceef1)) })
+        v.rect("floor", ui.Box { style: base, w: .Fill, h: .Fill })
+        // The page's own shadow lifts it off the background.
+        v.col("page-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.cam.ox, top: a.cam.oy, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let s = v.style(ui.Style { bg: .Some(ink(0xffffff)), shadow_blur: 30.0, shadow_dy: 8.0, shadow_alpha: 0.14, transition: .Snap })
+            v.rect("page", ui.Box { style: s, w: fixed(a.doc.w * a.cam.scale), h: fixed(a.doc.h * a.cam.scale) })
+        }
+        if !a.shot.is_none() {
+            let k = a.cam.scale
+            v.col("art-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.cam.ox + a.shot_x * k, top: a.cam.oy + a.shot_y * k, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let s = v.style(ui.Style { transition: .Snap })
+                v.image_styled("art", ui.Size { w: a.shot_w * k, h: a.shot_h * k }, a.shot, s)
+            }
+        }
+        v.canvas("marks", ui.Size { w: v.vw, h: v.vh }) { mut c, _t => marks(a, mut c) }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, clicks } => if button is .Left { .Send(.Press { x: e.x, y: e.y, clicks, shift: e.mods.shift }) } else { .Pass }
+            .Move => .Send(.Hover { x: e.x, y: e.y, shift: e.mods.shift })
+            .Up { .. } | .Cancel => .Send(.Release)
+            .Wheel { dx, dy, .. } => .Send(.Wheel { x: e.x, y: e.y, dx, dy, zoom: e.mods.cmd || e.mods.ctrl })
+            .Key { key, repeat } => {
+                // Plain characters come again as text; claiming them here would swallow typing.
+                let typing = a.caret is .Some(_) && key is .Char { .. }
+                // Space alone would press the focused control instead of arriving as text.
+                if a.caret is .Some(_) && key is .Space { return .Send(.Typed { text: " " }) }
+                if e.mods.cmd || e.mods.ctrl || typing { .Pass } else { .Send(.Key { key, mods: e.mods, repeat }) }
+            }
+            .KeyUp { key } => .Send(.KeyUp { key })
+            .Text { text } => if a.caret is .Some(_) { .Send(.Typed { text }) } else { .Take }
+            _ => .Pass
+        }
+    }
+    if a.layers { layer_list(a, mut v) }
+    inspector(a, mut v)
+    if a.history { film(a, mut v) }
+    tools(a, mut v)
+    top_bar(a, mut v)
+}
+
+/// Selection, handles, guides and the caret, drawn over the artwork at full sharpness.
+priv fn marks(a: retina.App, mut c: ui.canvas.Ctx) {
+    let blue = ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) }
+    if a.hover != 0 && a.hover != a.sel && a.grab is .None {
+        if a.doc.index_of(a.hover) is .Some(h) { outline(a.doc.layers[h], a.cam, mut c, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(BLUE, 0.5) }) }
+    }
+    let pink = ui.canvas.StrokeStyle { width: 1.0, ink: ink(0xff2d78) }
+    if a.guide_x is .Some(g) {
+        let x = g * a.cam.scale + a.cam.ox
+        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, a.vh), pink)
+    }
+    if a.guide_y is .Some(g) {
+        let y = g * a.cam.scale + a.cam.oy
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(a.vw, y), pink)
+    }
+    let .Some(i) = a.current() else { return }
+    let l = a.doc.layers[i]
+    if a.caret is .Some(at) {
+        outline(l, a.cam, mut c, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(BLUE, 0.45) })
+        if a.assets.face(l.font) is .Some(f) {
+            let lay = retina.text_layout(l, a.assets.faces[f])
+            let s = lay.stop(at)
+            let top = s.line.to_f32() * lay.line_h - l.h * 0.5
+            c.line(spot(l, a.cam, s.x - l.w * 0.5, top), spot(l, a.cam, s.x - l.w * 0.5, top + lay.line_h), ui.canvas.StrokeStyle { width: 2.0, ink: ink(BLUE) })
+        }
+        return
+    }
+    outline(l, a.cam, mut c, blue)
+    if a.reframing {
+        for k in [0.0 - 0.1666667f32, 0.1666667] {
+            let thin = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0xffffff, 0.7) }
+            c.line(spot(l, a.cam, k * l.w, 0.0 - l.h * 0.5), spot(l, a.cam, k * l.w, l.h * 0.5), thin)
+            c.line(spot(l, a.cam, 0.0 - l.w * 0.5, k * l.h), spot(l, a.cam, l.w * 0.5, k * l.h), thin)
+        }
+    }
+    // While dragging, only the work shows.
+    if !(a.grab is .None) && !(a.grab is .Pan { .. }) { return }
+    for h in 0..8u64 {
+        if !retina.has_handle(l, a.cam, h) { continue }
+        let (hx, hy) = retina.HANDLES[h]
+        knob_dot(a, l, mut c, hx, hy)
+    }
+    let (bx, by) = retina.handle_at(l, a.cam, 0.0, 1.0)
+    let (tx, ty) = retina.handle_at(l, a.cam, 0.0, 2.0)
+    c.line(ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(tx, ty), ui.canvas.StrokeStyle { width: 1.0, ink: ink(BLUE) })
+    knob_dot(a, l, mut c, 0.0, 2.0)
+}
+
+priv fn knob_dot(a: retina.App, l: retina.Layer, mut c: ui.canvas.Ctx, hx: f32, hy: f32) {
+    let (x, y) = retina.handle_at(l, a.cam, hx, hy)
+    c.arc(ui.canvas.Pt.new(x, y), 2.4, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 4.8, ink: ink(0xffffff) })
+    c.arc(ui.canvas.Pt.new(x, y), 4.8, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) })
+}
+
+/// A point in a layer's own frame, measured from its centre, in the window.
+priv fn spot(l: retina.Layer, cam: retina.Camera, x: f32, y: f32) -> ui.canvas.Pt {
+    let (s, c) = std.f32.sin_cos(l.rot)
+    ui.canvas.Pt.new((l.x + l.w * 0.5 + x * c - y * s) * cam.scale + cam.ox, (l.y + l.h * 0.5 + x * s + y * c) * cam.scale + cam.oy)
+}
+
+priv fn outline(l: retina.Layer, cam: retina.Camera, mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle) {
+    let w = l.w * 0.5
+    let h = l.h * 0.5
+    let p = spot(l, cam, 0.0 - w, 0.0 - h)
+    let q = spot(l, cam, w, 0.0 - h)
+    let r = spot(l, cam, w, h)
+    let s = spot(l, cam, 0.0 - w, h)
+    c.line(p, q, st)
+    c.line(q, r, st)
+    c.line(r, s, st)
+    c.line(s, p, st)
+}
+
+priv fn top_bar(a: retina.App, mut v: ui.View<retina.Msg>) {
+    v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Start, pad: ui.Insets.all(14.0) }) { mut v =>
+        let s = card(mut v, 5.0, 14.0)
+        v.row("left", ui.Box { style: s, w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+            tool(mut v, "home", "All designs", .Back, 30.0, false, true, .Home)
+            let f = v.style(ui.Style { pad: ui.Insets.xy(6.0, 7.0), radius: 8.0, hover_bg: .Some(ui.Color.from_rgb(INK, 0.05)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink(INK)) })
+            v.field("title", "Design name", a.repo.refs.title, ui.FieldSpec { w: fixed(170.0), h: fixed(30.0), style: f }) { move t => .Rename(t) }
+        }
+        solid(mut v)
+        v.space()
+        let q = card(mut v, 5.0, 14.0)
+        v.col("right-side", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+            v.row("right", ui.Box { style: q, w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                let (back, forward) = (a.can_undo(), a.can_redo())
+                tool(mut v, "undo", "Undo", .Undo, 30.0, false, back, .Undo)
+                tool(mut v, "redo", "Redo", .Redo, 30.0, false, forward, .Redo)
+                tool(mut v, "history", "History", .History, 30.0, a.history, true, .ToggleHistory)
+                v.spacer("gap", fixed(4.0), fixed(1.0))
+                let e = v.style(ui.Style {
+                    radius: 9.0, corners: .Squircle, bg: .Some(ink(INK)), hover_bg: .Some(ink(0x2b2f36)), color: .Some(ink(0xffffff)), font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
+                })
+                v.button_box("export", "Export", fixed(74.0), fixed(30.0), e, .Open(.Export))
+            }
+            solid(mut v)
+            if a.panel is .Export {
+                let m = card(mut v, 6.0, 14.0)
+                v.col("exports", ui.Box { style: m, w: fixed(216.0), h: .Hug, gap: 2.0 }) { mut v =>
+                    let w = a.doc.w.to_u64()
+                    let h = a.doc.h.to_u64()
+                    menu_row(mut v, "png", "PNG", "$w × $h", .Export(.Png))
+                    menu_row(mut v, "png2", "PNG, double size", "${w * 2} × ${h * 2}", .Export(.Png2x))
+                    menu_row(mut v, "jpeg", "JPEG", "Smaller file", .Export(.Jpeg))
+                }
+                solid(mut v)
+            }
+        }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<retina.Msg>, key: str, name: str, note: str, move msg: retina.Msg) {
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 8.0), hover_bg: .Some(ui.Color.from_rgb(INK, 0.05)) })
+    v.col(key, ui.Box { style: s, w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+        v.on_click(msg)
+        v.describe(0, name)
+        let n = type_of(mut v, 13.0, true, INK)
+        v.text("name", name, n)
+        let q = type_of(mut v, 11.5, false, SOFT)
+        v.text("note", note, q)
+    }
+}
+
+priv fn tools(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let below: f32 = if a.history { 152.0 } else { 16.0 }
+    v.col("tools", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 10.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: below } }) { mut v =>
+        if a.panel is .Ai { ai_panel(a, mut v) }
+        let s = card(mut v, 6.0, 18.0)
+        v.row("bar", ui.Box { style: s, w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            tool(mut v, "image", "Add image", .Image, 40.0, false, true, .AddImage)
+            tool(mut v, "text", "Add text", .Text, 40.0, false, true, .AddText)
+            tool(mut v, "rect", "Add rectangle", .Rect, 40.0, false, true, .AddRect)
+            tool(mut v, "ellipse", "Add ellipse", .Ellipse, 40.0, false, true, .AddEllipse)
+            let line = v.style(ui.Style { bg: .Some(ink(FAINT)) })
+            v.rect("line", ui.Box { style: line, w: fixed(1.0), h: fixed(22.0) })
+            tool(mut v, "ai", "AI", .Spark, 40.0, a.panel is .Ai || a.job is .Some(_), true, .Open(.Ai))
+            tool(mut v, "layers", "Layers", .Layers, 40.0, a.layers, true, .ToggleLayers)
+        }
+        solid(mut v)
+    }
+}
+
+priv fn ai_panel(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let s = card(mut v, 14.0, 18.0)
+    let blank = if a.key.is_empty() { a.key_text.is_empty() } else { a.prompt.is_empty() }
+    let input = v.style(ui.Style { pad: ui.Insets.xy(12.0, 9.0), radius: 10.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.05)), color: .Some(ink(if blank { SOFT } else { INK })), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+    v.col("ai", ui.Box { style: s, w: fixed(460.0), h: .Hug, gap: 10.0 }) { mut v =>
+        let head = type_of(mut v, 13.0, true, INK)
+        let note = type_of(mut v, 11.5, false, SOFT)
+        if a.key.is_empty() {
+            v.text("head", "Bring your own AI key", head)
+            v.text("note", "Retina works fully offline without one. Your key stays in the Keychain.", note)
+            v.row("ask", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.field("key", "OpenAI API key", a.key_text, ui.FieldSpec { h: fixed(36.0), style: input }) { move t => .KeyText(t) }
+                choice(mut v, "save", "Save key", true, fixed(84.0), .SaveKey)
+            }
+        } else if a.job is .Some(j) {
+            v.text("head", "Creating “${retina.short_name(j.prompt)}”", head)
+            v.text("note", "Keep working. The result arrives as a new version.", note)
+        } else {
+            let editing = a.ai_target() is .Some(_)
+            v.text("head", if editing { "Change the selected image" } else { "Create an image" }, head)
+            v.row("ask", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.field("prompt", if editing { "What should change?" } else { "Describe the image" }, a.prompt, ui.FieldSpec { h: fixed(36.0), style: input }) { move t => .Prompt(t) }
+                choice(mut v, "go", if editing { "Change" } else { "Create" }, true, fixed(76.0), .AskAi)
+            }
+            if editing {
+                v.row("ideas", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    choice(mut v, "bg", "Remove background", false, .Hug, .Prompt("Remove the background and leave it transparent. Keep the subject exactly as it is."))
+                    choice(mut v, "tidy", "Tidy up", false, .Hug, .Prompt("Remove distracting objects and clutter. Keep everything else exactly as it is."))
+                    choice(mut v, "light", "Golden hour", false, .Hug, .Prompt("Relight this photo as if taken at golden hour. Keep the composition exactly as it is."))
+                }
+            }
+            v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("note", if editing { "Sends this image and your words to your AI provider." } else { "Sends your words to your AI provider." }, note)
+                v.space()
+                let link = v.style(ui.Style { color: .Some(ink(SOFT)), hover_color: .Some(ink(INK)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+                v.button_styled("forget", "Remove key", link, .ForgetKey)
+            }
+        }
+    }
+    solid(mut v)
+}
+
+priv fn layer_list(a: retina.App, mut v: ui.View<retina.Msg>) {
+    v.col("layers-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 70.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let s = card(mut v, 6.0, 16.0)
+        v.col("layers", ui.Box { style: s, w: fixed(224.0), h: .Hug, gap: 1.0 }) { mut v =>
+            if a.doc.layers.is_empty() {
+                let q = v.style(ui.Style { pad: ui.Insets.all(10.0), color: .Some(ink(SOFT)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                v.text("empty", "Nothing on the page yet", q)
+            }
+            let n = a.doc.layers.len()
+            for k in 0..std.num.min(n, 14) {
+                let l = a.doc.layers[n - 1 - k]
+                let on = l.id == a.sel
+                let r = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets { left: 10.0, top: 3.0, right: 4.0, bottom: 3.0 }, bg: if on { .Some(ui.Color.from_rgb(BLUE, 0.1)) } else { .None }, hover_bg: .Some(ui.Color.from_rgb(if on { BLUE } else { INK }, if on { 0.1 } else { 0.05 })) })
+                v.row_ix(l.id, ui.Box { style: r, w: .Fill, h: fixed(34.0), align: .Center, gap: 9.0 }) { mut v =>
+                    v.on_click(.Select(l.id))
+                    v.describe(0, l.name)
+                    let which: retina.Icon = match l.kind { .Image => .Image, .Text => .Text, .Rect => .Rect, .Ellipse => .Ellipse }
+                    icon(mut v, "kind", which, 15.0, ink(if on { BLUE } else { SOFT }))
+                    let t = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ink(if on { BLUE } else { INK })), opacity: if l.hidden { 0.4 } else { 1.0 } })
+                    v.text_box("name", l.name, .Fill, fixed(17.0), t)
+                    if on {
+                        tool(mut v, "up", "Raise", .Up, 24.0, false, true, .Reorder(.Up))
+                        tool(mut v, "down", "Lower", .Down, 24.0, false, true, .Reorder(.Down))
+                    }
+                    if on || l.hidden { tool(mut v, "eye", if l.hidden { "Show" } else { "Hide" }, if l.hidden { .EyeOff } else { .Eye }, 24.0, false, true, .ToggleHidden(l.id)) }
+                }
+            }
+        }
+        solid(mut v)
+    }
+}
+
+const PANEL_W: f32 = 232.0
+
+/// A labelled value that is dragged anywhere along its width; double-width targets, no tiny thumb.
+priv fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f32, hi: f32) {
+    let val = retina.knob_value(l, k)
+    let both = lo < 0.0
+    let t = std.f32.clamp((val - lo) / (hi - lo), 0.0, 1.0)
+    let shown = match k {
+        .Size => "${val.to_i64()}"
+        .Angle => "${(val * 360.0).to_i64()}°"
+        .Leading | .Zoom => "${std.f32.round(val * 100.0).to_i64()}%"
+        _ => "${std.f32.round(val * 100.0).to_i64()}"
+    }
+    let name = retina.knob_name(k)
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.045)), hover_bg: .Some(ui.Color.from_rgb(INK, 0.07)), clip_children: true })
+    v.stack(name, ui.Box { style: s, w: fixed(PANEL_W), h: fixed(28.0) }) { mut v =>
+        v.on_drag { e =>
+            match e.kind {
+                .Cancel => .None
+                _ => {
+                    let at = lo + (hi - lo) * e.ratio_x()
+                    // A two-sided value rests easily at zero.
+                    if both && std.f32.abs(at) < (hi - lo) * 0.02 { at = 0.0 }
+                    .Some(.Scrub { knob: k, value: at, done: e.kind is .End })
+                }
+            }
+        }
+        v.describe(0, "$name $shown")
+        let zero = if both { (0.0 - lo) / (hi - lo) } else { 0.0 }
+        let from = std.f32.min(t, zero)
+        let to = std.f32.max(t, zero)
+        v.row("fill", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: from * PANEL_W, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BLUE, 0.16)), transition: .Snap })
+            v.rect("bar", ui.Box { style: bar, w: fixed((to - from) * PANEL_W), h: .Fill })
+        }
+        v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            let n = type_of(mut v, 12.0, false, INK)
+            v.text("name", name, n)
+            v.space()
+            let q = type_of(mut v, 12.0, true, if val == 0.0 { SOFT } else { INK })
+            v.text("value", shown, q)
+        }
+    }
+}
+
+priv fn heading(mut v: ui.View<retina.Msg>, key: str, text: str) {
+    let s = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ink(SOFT)), pad: ui.Insets { left: 2.0, top: 8.0, right: 0.0, bottom: 1.0 } })
+    v.text(key, text, s)
+}
+
+priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let i = a.current()
+    v.col("inspect-at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 70.0, right: 14.0, bottom: if a.history { 152.0 } else { 14.0 } } }) { mut v =>
+        let s = card(mut v, 12.0, 18.0)
+        let room = v.vh - (if a.history { 222.0 } else { 84.0 }) - 26.0
+        v.col("inspect", ui.Box { style: s, w: fixed(PANEL_W + 26.0), h: .Hug }) { mut v =>
+          v.scroll("knobs", ui.Box { w: .Fill, h: .Hug, max_h: room, gap: 5.0 }) { mut v =>
+            match i {
+                .None => {
+                    heading(mut v, "h", "Page")
+                    paint(a, mut v)
+                }
+                .Some(at) => {
+                    let l = a.doc.layers[at]
+                    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                        let n = type_of(mut v, 13.0, true, INK)
+                        v.text_box("name", l.name, .Fill, fixed(18.0), n)
+                        tool(mut v, "copy", "Duplicate", .Copy, 26.0, false, true, .Duplicate)
+                        tool(mut v, "trash", "Delete", .Trash, 26.0, false, true, .Delete)
+                    }
+                    match l.kind {
+                        .Image => image_controls(l, mut v)
+                        .Text => { text_controls(a, l, mut v); paint(a, mut v) }
+                        _ => {
+                            paint(a, mut v)
+                            if l.kind is .Rect { scrub(mut v, l, .Radius, 0.0, 1.0) }
+                        }
+                    }
+                    if !(l.kind is .Text) { scrub(mut v, l, .Shadow, 0.0, 1.0) }
+                    scrub(mut v, l, .Opacity, 0.0, 1.0)
+                }
+            }
+          }
+        }
+        solid(mut v)
+    }
+}
+
+priv fn image_controls(l: retina.Layer, mut v: ui.View<retina.Msg>) {
+    let all = retina.looks()
+    for r in 0..2u64 {
+        v.row_at("looks", r, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            for n in r * 4..r * 4 + 4 {
+                let on = all[n].adjust == l.adjust
+                let s = v.style(ui.Style {
+                    radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.05) }), hover_bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.09) })
+                    color: .Some(ink(if on { 0xffffff } else { INK })), font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center)
+                })
+                v.button_box(all[n].name, all[n].name, .Fill, fixed(28.0), s, .Look(n))
+            }
+        }
+    }
+    heading(mut v, "light", "Light")
+    scrub(mut v, l, .Exposure, 0.0 - 1.0, 1.0)
+    scrub(mut v, l, .Contrast, 0.0 - 1.0, 1.0)
+    scrub(mut v, l, .Highlights, 0.0 - 1.0, 1.0)
+    scrub(mut v, l, .Shadows, 0.0 - 1.0, 1.0)
+    heading(mut v, "colour", "Color")
+    scrub(mut v, l, .Warmth, 0.0 - 1.0, 1.0)
+    scrub(mut v, l, .Tint, 0.0 - 1.0, 1.0)
+    scrub(mut v, l, .Saturation, 0.0 - 1.0, 1.0)
+    heading(mut v, "finish", "Finish")
+    scrub(mut v, l, .Fade, 0.0, 1.0)
+    scrub(mut v, l, .Vignette, 0.0, 1.0)
+    scrub(mut v, l, .Zoom, 1.0, 4.0)
+    scrub(mut v, l, .Radius, 0.0, 1.0)
+}
+
+priv fn text_controls(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>) {
+    let n: u64 = 0
+    while n < a.assets.faces.len() {
+        v.row_at("faces", n, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            for k in n..std.num.min(n + 2, a.assets.faces.len()) {
+                let name = a.assets.faces[k].name
+                let on = name == l.font
+                let s = v.style(ui.Style {
+                    radius: 8.0, corners: .Squircle, bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.05) }), hover_bg: .Some(if on { ink(INK) } else { ui.Color.from_rgb(INK, 0.09) })
+                    color: .Some(ink(if on { 0xffffff } else { INK })), font: ui.Font.aligned(11.5, ui.FACE_USER + k.to_u8(), .Center)
+                })
+                v.button_box(name, name.replace(" SemiBold", " Bold"), .Fill, fixed(30.0), s, .Font(name.clone()))
+            }
+        }
+        n += 2
+    }
+    v.row("align", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        tool(mut v, "left", "Align left", .AlignLeft, 30.0, l.align == 0, true, .AlignText(0))
+        tool(mut v, "centre", "Align centre", .AlignCenter, 30.0, l.align == 1, true, .AlignText(1))
+        tool(mut v, "right", "Align right", .AlignRight, 30.0, l.align == 2, true, .AlignText(2))
+    }
+    scrub(mut v, l, .Size, 8.0, std.f32.max(a.doc.h * 0.4, 100.0))
+    scrub(mut v, l, .Leading, 0.7, 2.2)
+    scrub(mut v, l, .Tracking, 0.0 - 0.1, 0.5)
+}
+
+priv fn swatch(mut v: ui.View<retina.Msg>, ix: u64, rgb: u32, on: bool) {
+    let s = v.style(ui.Style { corners: .Circle, radius: 13.0, bg: .Some(ink(rgb)), border: .Some(if on { ink(BLUE) } else { ui.Color.from_rgb(INK, 0.14) }), hover_border: .Some(ink(BLUE)), border_w: if on { 2.5 } else { 1.0 } })
+    v.col_at("swatch", ix, ui.Box { style: s, w: fixed(26.0), h: fixed(26.0) }) { mut v =>
+        v.on_click(.Paint(rgb))
+        v.describe(0, "Color ${retina.hex(rgb)}")
+    }
+}
+
+priv fn paint(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let f = a.fill()
+    let now = if a.second && f.gradient { f.b } else { f.a }
+    v.row("mode", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        choice(mut v, "solid", "Solid", !f.gradient, .Fill, .Gradient(false))
+        choice(mut v, "gradient", "Gradient", f.gradient, .Fill, .Gradient(true))
+    }
+    if f.gradient {
+        v.row("ends", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            choice(mut v, "from", "From", !a.second, .Fill, .PaintSecond(false))
+            choice(mut v, "to", "To", a.second, .Fill, .PaintSecond(true))
+        }
+        if a.current() is .Some(i) { scrub(mut v, a.doc.layers[i], .Angle, 0.0, 1.0) }
+    }
+    if !a.palette.is_empty() {
+        heading(mut v, "from-photo", "From your photo")
+        v.row("photo", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            for n in 0..std.num.min(a.palette.len(), 7) { swatch(mut v, 100 + n, a.palette[n], a.palette[n] == now) }
+        }
+        heading(mut v, "all", "Colors")
+    }
+    for r in 0..2u64 {
+        v.row_at("swatches", r, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            for n in r * 7..r * 7 + 7 { swatch(mut v, n, SWATCHES[n], SWATCHES[n] == now) }
+        }
+    }
+    let s = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 9.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.045)), color: .Some(ink(INK)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.field("hex", "Hex color", if a.hex_text.is_empty() { retina.hex(now) } else { a.hex_text.clone() }, ui.FieldSpec { h: fixed(28.0), style: s }) { move t => .PaintHex(t) }
+}
+
+pub const FILM_ITEM: f32 = 104.0
+
+/// Every version of the design as pictures, newest on the right, with its forks above.
+priv fn film(a: retina.App, mut v: ui.View<retina.Msg>) {
+    v.col("film-at", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+        let s = card(mut v, 8.0, 18.0)
+        v.col("film", ui.Box { style: s, w: .Fill, h: fixed(130.0), gap: 6.0 }) { mut v =>
+            v.row("forks", ui.Box { w: .Fill, h: fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                for i in 0..a.repo.refs.forks.len() {
+                    let f = a.repo.refs.forks[i]
+                    // Undone edits stay out of the way unless they are the ones being looked at.
+                    if f.quiet && i != a.repo.refs.on && !a.show_quiet { continue }
+                    v.row_at("fork", i, ui.Box { w: .Hug, h: .Hug }) { mut v => choice(mut v, "fork", f.name, i == a.repo.refs.on, .Hug, .Visit { fork: i, version: f.tip.clone() }) }
+                }
+                let quiet: u64 = 0
+                for f in a.repo.refs.forks { if f.quiet { quiet += 1 } }
+                if quiet > 0 {
+                    let q = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), color: .Some(ink(SOFT)), hover_color: .Some(ink(INK)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+                    v.button_styled("quiet", if a.show_quiet { "Hide undone edits" } else { "Show undone edits ($quiet)" }, q, .ShowQuiet)
+                }
+                v.space()
+                let blank = a.repo.mark_of(a.repo.refs.head) is .None
+                let n = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, corners: .Squircle, bg: .Some(ui.Color.from_rgb(INK, 0.045)), color: .Some(ink(if blank { SOFT } else { INK })), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+                v.field("name", "Name this version", a.repo.mark_of(a.repo.refs.head) ?? "", ui.FieldSpec { w: fixed(180.0), h: fixed(28.0), style: n }) { move t => .NameVersion(t) }
+                choice(mut v, "new-fork", "Fork from here", false, .Hug, .Fork)
+            }
+            v.row("frames", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center }) { mut v =>
+                let (from, to) = a.film_range()
+                // `line` runs newest first; the strip reads left to right.
+                let k = to
+                while k > from {
+                    k -= 1
+                    let on = a.line[k] == a.repo.refs.head
+                    let named = a.repo.mark_of(a.line[k]) is .Some(_)
+                    let c = v.style(ui.Style { radius: 10.0, corners: .Squircle, bg: if on { .Some(ui.Color.from_rgb(BLUE, 0.12)) } else { .None }, hover_bg: .Some(ui.Color.from_rgb(if on { BLUE } else { INK }, if on { 0.12 } else { 0.05 })), pad: ui.Insets.xy(4.0, 4.0) })
+                    v.col_ix(k, ui.Box { style: c, w: fixed(FILM_ITEM), h: fixed(80.0), align: .Center, gap: 3.0 }) { mut v =>
+                        v.on_click(.Visit { fork: a.repo.refs.on, version: a.line[k].clone() })
+                        v.describe(0, "Version: ${a.actions[k]}")
+                        v.col("frame", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => thumb(a, mut v, a.line[k], 92.0, 54.0) }
+                        let t = v.style(ui.Style { font: ui.Font.aligned(10.5, if named { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center), color: .Some(ink(if on { BLUE } else if named { INK } else { SOFT })) })
+                        v.text_box("what", a.actions[k], .Fill, fixed(14.0), t)
+                    }
+                }
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dx, dy, .. } => .Send(.ScrollFilm(dx + dy))
+                .Down { .. } | .Move => .Take
+                _ => .Pass
+            }
+        }
+    }
+}

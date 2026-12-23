@@ -1,0 +1,87 @@
+namespace retina
+
+priv fn doc_with(n: u64) -> retina.Doc {
+    let d = retina.Doc.new(100.0, 100.0)
+    for i in 0..n { let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "r$i" }) }
+    d
+}
+
+/// A design with versions of 0, 1, 2 and 3 layers.
+priv fn four() -> retina.Repo needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, retina.Damaged, std.Malformed, std.json.Bad } {
+    let r = retina.Repo.create("/d", "Test", doc_with(0))?
+    for i in 1..4u64 { let _ = r.commit(doc_with(i), "Added $i")? }
+    r
+}
+
+test "undo and redo walk the line and stop at its ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = four()?
+        assert !r.redo()?
+        assert r.undo()? && r.undo()? && r.undo()?
+        assert !r.undo()?
+        assert r.doc_at(r.refs.head)?.layers.len() == 0
+        assert r.redo()?
+        assert r.doc_at(r.refs.head)?.layers.len() == 1
+    }
+}
+
+test "editing after undo keeps the undone edits on a quiet fork" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = four()?
+        let lost = r.refs.head.clone()
+        let _ = r.undo()?
+        assert r.commit(doc_with(9), "Other")?
+        assert r.refs.on == 0 && r.refs.forks.len() == 2
+        assert r.refs.forks[1].quiet && r.refs.forks[1].tip == lost
+        assert r.doc_at(lost)?.layers.len() == 3
+        assert r.line(r.refs.head, 100)?.len() == 4
+    }
+}
+
+test "editing an old version from the history opens a fork and leaves the original alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = four()?
+        let tip = r.refs.head.clone()
+        let line = r.line(tip, 100)?
+        r.visit(0, line[2])?
+        assert r.browsing
+        assert r.commit(doc_with(7), "Tried something")?
+        assert r.refs.on == 1 && r.refs.forks[1].name == "Fork 1" && !r.refs.forks[1].quiet
+        assert r.refs.forks[0].tip == tip
+        assert !r.browsing
+        r.visit(0, tip)?
+        assert !r.browsing && r.doc_at(r.refs.head)?.layers.len() == 3
+    }
+}
+
+test "saving an unchanged document adds no version" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = four()?
+        assert !r.commit(doc_with(3), "Nothing")?
+        assert r.line(r.refs.head, 100)?.len() == 4
+    }
+}
+
+test "history, names and place survive reopening" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = four()?
+        let head = r.refs.head.clone()
+        r.mark(head, "First draft")?
+        let _ = r.undo()?
+        let again = retina.Repo.open("/d")?
+        assert again.refs == r.refs
+        assert again.mark_of(again.refs.forks[0].tip) == .Some("First draft")
+    }
+}
+
+test "a damaged or forged object is refused, not shown" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let r = four()?
+        let h = r.version(r.refs.head)?.doc
+        std.sys.write_text("/d/objects/${h[0..2]}/${h[2..]}", "{}")?
+        let doc: Option<retina.Doc> = try r.doc_at(r.refs.head)
+        assert doc is .None
+        let file: Option<Vec<u8>> = try retina.get_object("/d", "../../../../etc/passwd")
+        assert file is .None
+    }
+}
