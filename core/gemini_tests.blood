@@ -1,0 +1,93 @@
+namespace retina
+
+priv fn nearly(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.05 }
+priv fn reason(raw: str) -> str { match retina.gemini_answer(raw) { .Ok(_) => "", .Err(e) => e } }
+
+test "keys go to the company that issued them" {
+    assert retina.provider_of("AIzaSyExample", false) == .Gemini
+    assert retina.provider_of("AIzaSyExample", true) == .Gemini
+    assert retina.provider_of("AQ.example", false) == .Gemini
+    assert retina.provider_of("sk-proj-example", false) == .OpenAi
+    assert retina.provider_of("local-server-key", true) == .OpenAi
+}
+
+test "a request carries the photo, the words and only the options that are set" {
+    let s = retina.gemini_ask(retina.GeminiAsk { prompt: "make it \"dusk\"", photo: .Some(("image/jpeg", "QUJD")), size: "1K", clear: true })
+    assert s == "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":\"image/jpeg\",\"data\":\"QUJD\"}},{\"text\":\"make it \\\"dusk\\\"\"}]}],\"generationConfig\":{\"responseModalities\":[\"TEXT\",\"IMAGE\"],\"imageConfig\":{\"imageSize\":\"1K\",\"background\":\"TRANSPARENT\"}}}"
+}
+
+test "pictures come back in order with their names, without the model's drafts" {
+    let raw = "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"planning\",\"thought\":true},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"ZHJhZnQ=\"},\"thought\":true},{\"text\":\"Here you go.\\n**Background**\"},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"QQ==\"},\"thoughtSignature\":\"x\"},{\"text\":\"2. Red cup\\n\"},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"Qg==\"}}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"totalTokenCount\":9},\"modelVersion\":\"m\"}"
+    match retina.gemini_answer(raw) {
+        .Ok(m) => {
+            assert m.len() == 2
+            assert m[0].label == "Background" && m[0].bytes == [65]
+            assert m[1].label == "Red cup" && m[1].bytes == [66]
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+test "no picture always comes with a reason" {
+
+    assert reason("{\"error\":{\"code\":400,\"message\":\"API key not valid.\",\"details\":[{\"reason\":\"X\"}]}}") == "Gemini said: API key not valid."
+    assert reason("{\"promptFeedback\":{\"blockReason\":\"IMAGE_SAFETY\"}}").starts_with("Gemini declined")
+    assert reason("{\"candidates\":[{\"finishReason\":\"IMAGE_SAFETY\"}]}").starts_with("Gemini declined")
+    assert reason("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Which cup?\"}]},\"finishReason\":\"STOP\"}]}") == "Gemini sent no image. It said: Which cup?"
+    assert reason("<html>").starts_with("Gemini's answer couldn't be read")
+}
+
+test "splitting is asked for in words, with or without naming the parts" {
+    assert retina.split_parts("Split into layers") == .Some("")
+    assert retina.split_parts("split into layers: the cup, the spoon ") == .Some("the cup, the spoon")
+    assert retina.split_parts("Make it brighter") is .None
+    let (tall, _) = retina.gemini_ratio(1080.0, 1920.0)
+    let (wide, _) = retina.gemini_ratio(1500.0, 500.0)
+    assert tall == "9:16" && wide == "21:9"
+}
+
+test "a cut-out lands exactly where it was in the photo" {
+    // A 100 by 80 canvas, clear but for a solid block at x 60..80, y 10..30.
+    let px = Vec.filled<u8>(100 * 80 * 4, 0)
+    for y in 10..30u64 { for x in 60..80u64 { for c in 0..4u64 { px[(y * 100 + x) * 4 + c] = 255 } } }
+    let img = image.Image { w: 100, h: 80, pixels: px }
+    assert !retina.covers(img)
+
+    let frame = retina.Layer { id: 1, kind: .Image, name: "p", x: 50.0, y: 20.0, w: 200.0, h: 160.0, radius: 0.3 }
+    match retina.cut_out(frame, img) {
+        .Some(got) => {
+            let (l, cut) = got
+            assert cut.w == 20 && cut.h == 20 && l.radius == 0.0
+            assert nearly(l.x, 170.0) && nearly(l.y, 40.0) && nearly(l.w, 40.0) && nearly(l.h, 40.0)
+        }
+        .None => { assert false }
+    }
+    // Turned a quarter, the block's centre turns about the photo's centre.
+    frame.rot = 1.5707964
+    match retina.cut_out(frame, img) {
+        .Some(got) => { let (l, _) = got; assert nearly(l.x + 20.0, 190.0) && nearly(l.y + 20.0, 140.0) }
+        .None => { assert false }
+    }
+    // Zoomed in on the middle, the block is outside the frame.
+    frame.zoom = 4.0
+    assert retina.cut_out(frame, img) is .None
+}
+
+test "a cut-out sent on a padded canvas comes back in the same place" {
+    let px = Vec.filled<u8>(90 * 40 * 4, 255)
+    let small = image.Image { w: 90, h: 40, pixels: px }
+    let l = retina.Layer { id: 1, kind: .Image, name: "cup", x: 30.0, y: 70.0, w: 180.0, h: 80.0, rot: 0.6, shadow: 0.4 }
+    let (_, ratio) = retina.gemini_ratio(90.0, 40.0)
+    let sent = retina.padded(small, ratio)
+    assert !retina.covers(sent)
+    let canvas = retina.canvas_of(l, 90.0, 40.0, sent.w.to_f32(), sent.h.to_f32())
+    match retina.cut_out(canvas, sent) {
+        .Some(got) => {
+            let (back, _) = got
+            // Within a pixel of the picture, which is two units here.
+            assert std.f32.abs(back.x - l.x) < 2.0 && std.f32.abs(back.y - l.y) < 2.0
+            assert nearly(back.w, l.w) && nearly(back.h, l.h) && back.rot == l.rot
+        }
+        .None => { assert false }
+    }
+}

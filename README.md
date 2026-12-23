@@ -46,15 +46,24 @@ Designs live in `~/Library/Application Support/Retina`, one folder each. Images 
 
 ## AI (optional)
 
-Retina makes no network requests unless you add your own API key and press Create or Change. The selected image and your words then go to that provider, and the result arrives as a new version. The key is kept in the macOS Keychain.
+Retina makes no network requests unless you add your own API key and press Create or Change. The key is kept in the macOS Keychain. It takes a [Gemini key](https://aistudio.google.com/apikey) or an OpenAI key and tells them apart by how they start. Image models are paid, and each picture made is billed by the provider.
 
-It speaks the OpenAI Images API. To use another model or a compatible server:
+Click the sparkle button, then:
 
-| Variable | Default |
-| --- | --- |
-| `RETINA_AI_MODEL` | `gpt-image-1` |
-| `RETINA_AI_URL` | `https://api.openai.com/v1` |
-| `RETINA_AI_KEY` | the key in the Keychain |
+- **Create an image** with nothing selected.
+- **Change a photo or a cut-out** by selecting it and saying what should change. Cut-outs stay transparent and in place.
+- **Remove the background** with real transparency (Gemini).
+- **Split a photo into layers** (Gemini). You get a filled-in background and each subject as its own layer, exactly where it was. To choose the parts, name them: `Split into layers: cup, spoon`.
+
+The selected image and your words go to the provider, and the result arrives as a new version.
+
+| Variable | Gemini key | OpenAI key |
+| --- | --- | --- |
+| `RETINA_AI_MODEL` | `gemini-nano-banana-3` | `gpt-image-1` |
+| `RETINA_AI_URL` | `https://generativelanguage.googleapis.com/v1beta` | `https://api.openai.com/v1` |
+| `RETINA_AI_KEY` | the key in the Keychain | the key in the Keychain |
+
+Any server that speaks the OpenAI Images API works too: set `RETINA_AI_URL` to it.
 
 ## Develop
 

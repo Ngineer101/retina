@@ -80,7 +80,11 @@ pub struct Recent { pub dir: str, pub title: str, pub head: str, pub touched_ms:
 pub struct Thumb { pub version: str, pub image: ui.ImageId, pub w: f32, pub h: f32 }
 
 /// A picture being changed by the AI provider: where its files are and what it will change.
-pub struct Job { pub dir: str, pub design: str, pub layer: u64, pub prompt: str }
+pub struct Job { pub dir: str, pub design: str, pub layer: u64, pub prompt: str, pub gemini: bool = false, pub split: bool = false
+    /// The answer should be a cut-out. When the picture sent was one already, `pic` is its size and
+    /// `canvas` the size of the clear canvas it was centred on.
+    pub clear: bool = false, pub pic: (f32, f32), pub canvas: (f32, f32)
+}
 
 pub struct App {
     pub root: str
@@ -116,6 +120,8 @@ pub struct App {
     pub toast_id: u64 = 0
     pub prompt: str = ""
     pub key_text: str = ""
+    /// `RETINA_AI_URL` names a server other than the usual ones.
+    pub own_server: bool = false
     pub key: str = ""
     pub job: Option<retina.Job> = .None
     /// The versions on the shown fork, newest first; refreshed on every change to the history.

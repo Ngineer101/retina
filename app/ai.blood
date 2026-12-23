@@ -21,13 +21,22 @@ struct Answer { data: Vec<retina.Got> = [], error: Option<retina.Trouble> = .Non
 /// Reads its secret from the environment rather than its arguments, which other programs can see.
 /// `done` appears only once the answer is complete.
 const SCRIPT: str = "cd \"$1\" || exit 1
-if [ -f in.png ]; then
+head='Authorization: Bearer'
+if [ \"$4\" = gemini ]; then
+  head='x-goog-api-key:'
+  set -- \"$2/models/$3:generateContent\" -H 'Content-Type: application/json' --data-binary @ask.json
+elif [ -f in.png ]; then
   set -- \"$2/images/edits\" --form-string \"model=$3\" -F 'prompt=<prompt.txt' -F 'image=@in.png;type=image/png'
 else
   set -- \"$2/images/generations\" -H 'Content-Type: application/json' --data-binary @ask.json
 fi
-(printf 'header = \"Authorization: Bearer %s\"\\n' \"$$RETINA_KEY\" | curl -sS --max-time 300 --proto '=https,http' -K - -o answer.json \"$@\" 2>error.txt
+(printf 'header = \"%s %s\"\\n' \"$$head\" \"$$RETINA_KEY\" | curl -sS --max-time 600 --proto '=https,http' -K - -o answer.json \"$@\" 2>error.txt
 echo $? >code.tmp; mv code.tmp done) >/dev/null 2>&1 </dev/null &"
+
+pub const CUT_OUT: str = "Remove the background and leave it transparent. Keep the subject exactly as it is."
+
+/// Whose service the saved key is for.
+pub fn App.provider(a: retina.App) -> retina.Provider { retina.provider_of(a.key, a.own_server) }
 
 pub fn load_key() -> str needs { std.sys.Env, ui.desktop.CredentialHost } {
     if std.sys.Env.var("RETINA_AI_KEY") is .Some(k) { return k }
@@ -61,22 +70,72 @@ pub fn App.ai_target(a: retina.App) -> Option<u64> {
     if a.doc.layers[i].kind is .Image { .Some(i) } else { .None }
 }
 
+/// Whether the selected picture has no clear parts, so there is something to split.
+pub fn App.whole_photo(a: retina.App) -> bool {
+    let .Some(i) = a.ai_target() else { return false }
+    match a.assets.picture(a.doc.layers[i].blob) { .Some(p) => a.assets.pictures[p].opaque, .None => false }
+}
+
+/// The first size that fits; sending more only costs upload time.
+priv fn level_to_send(p: retina.Picture) -> u64 {
+    let n: u64 = 0
+    while n + 1 < p.levels.len() && std.num.max(p.levels[n].w, p.levels[n].h).to_u64() > LARGEST { n += 1 }
+    n
+}
+
 pub fn App.ask_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if a.prompt.trim().is_empty() || a.key.is_empty() || a.job is .Some(_) { return }
     let dir = "${a.root}/.ai-${std.sys.Clock.wall().ns.to_u64() / 1000}"
-    let base = std.sys.Env.var("RETINA_AI_URL") ?? "https://api.openai.com/v1"
-    let model = std.sys.Env.var("RETINA_AI_MODEL") ?? "gpt-image-1"
+    let gemini = a.provider() == .Gemini
+    let base = std.sys.Env.var("RETINA_AI_URL") ?? (if gemini { "https://generativelanguage.googleapis.com/v1beta" } else { "https://api.openai.com/v1" })
+    let model = std.sys.Env.var("RETINA_AI_MODEL") ?? (if gemini { "gemini-nano-banana-3" } else { "gpt-image-1" })
     let layer: u64 = 0
+    let split = false
+    let clear = false
+    let (pic, canvas) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32))
     try {
         std.sys.Fs.make_dir_all(dir)?
-        match a.ai_target() {
+        if gemini {
+            let (page_ratio, _) = retina.gemini_ratio(a.doc.w, a.doc.h)
+            let ask = retina.GeminiAsk { prompt: a.prompt.trim(), ratio: page_ratio }
+            if a.ai_target() is .Some(i) {
+                layer = a.doc.layers[i].id
+                if a.assets.picture(a.doc.layers[i].blob) is .Some(p) {
+                    let n = level_to_send(a.assets.pictures[p])
+                    ask.size = retina.gemini_size(std.num.max(a.assets.pictures[p].levels[0].w, a.assets.pictures[p].levels[0].h).to_u64())
+                    ask.ratio = ""
+                    let whole = a.assets.pictures[p].opaque
+                    if !whole && retina.split_parts(a.prompt) is .Some(_) { a.say("This is already cut out. Select a whole photo to split it.", mut c); std.sys.Fs.remove_tree(dir)?; return }
+                    // An edited cut-out stays a cut-out.
+                    clear = a.prompt.trim() == CUT_OUT || !whole
+                    ask.clear = clear
+                    // JPEG uploads several times faster, but has no transparency.
+                    if whole {
+                        ask.photo = .Some(("image/jpeg", std.enc.base64_str(image.jpeg_encode(a.assets.pictures[p].levels[n], 93)?, .Standard)))
+                    } else {
+                        // Cut-outs come in any shape; a canvas of a shape Gemini makes keeps the edges.
+                        pic = (a.assets.pictures[p].levels[n].w.to_f32(), a.assets.pictures[p].levels[n].h.to_f32())
+                        let (pw, ph) = pic
+                        let (name, r) = retina.gemini_ratio(pw, ph)
+                        let sheet = retina.padded(a.assets.pictures[p].levels[n], r)
+                        ask.ratio = name.clone()
+                        canvas = (sheet.w.to_f32(), sheet.h.to_f32())
+                        ask.photo = .Some(("image/png", std.enc.base64_str(image.png_encode(sheet)?, .Standard)))
+                    }
+                }
+                if retina.split_parts(a.prompt) is .Some(parts) {
+                    split = true
+                    ask.prompt = retina.split_prompt(parts)
+                }
+            }
+            std.sys.write_text("$dir/ask.json", retina.gemini_ask(ask))?
+        } else {
+          match a.ai_target() {
             .Some(i) => {
                 layer = a.doc.layers[i].id
                 if a.assets.picture(a.doc.layers[i].blob) is .Some(p) {
-                    // The first size that fits; sending more only costs upload time.
-                    let n: u64 = 0
-                    while n + 1 < a.assets.pictures[p].levels.len() && std.num.max(a.assets.pictures[p].levels[n].w, a.assets.pictures[p].levels[n].h).to_u64() > LARGEST { n += 1 }
+                    let n = level_to_send(a.assets.pictures[p])
                     std.sys.Fs.write("$dir/in.png", image.png_encode(a.assets.pictures[p].levels[n])?)?
                 }
                 std.sys.write_text("$dir/prompt.txt", a.prompt)?
@@ -86,16 +145,17 @@ pub fn App.ask_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>)
                 let size = if r > 1.2 { "1536x1024" } else if r < 0.83 { "1024x1536" } else { "1024x1024" }
                 std.sys.write_text("$dir/ask.json", std.json.encode(Asked { model: model.clone(), prompt: a.prompt.clone(), size }))?
             }
+          }
         }
         let cmd = std.sys.command("/bin/sh")
-        for x in ["-c", SCRIPT, "retina-ai", dir.clone(), base, model] { cmd.args.push(x.clone()) }
+        for x in ["-c", SCRIPT, "retina-ai", dir.clone(), base, model, if gemini { "gemini" } else { "openai" }] { cmd.args.push(x.clone()) }
         let env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/local/bin", "RETINA_KEY=${a.key}"]
         for n in ["HOME", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "CURL_CA_BUNDLE"] {
             if std.sys.Env.var(n) is .Some(v) { env.push("$n=$v") }
         }
         cmd.env = .Some(env)
         let _ = std.sys.Process.run(cmd)?
-        a.job = .Some(retina.Job { dir, design: a.repo.dir.clone(), layer, prompt: a.prompt.trim() })
+        a.job = .Some(retina.Job { dir, design: a.repo.dir.clone(), layer, prompt: a.prompt.trim(), gemini, split, clear, pic, canvas })
         a.panel = .None
         c.after(std.time.millis(400), .PollAi)
     } catch { _ => a.say("Couldn't start the request.", mut c) }
@@ -111,37 +171,105 @@ pub fn App.poll_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sy
     let raw: str = std.sys.Fs.read_text("${job.dir}/answer.json") ?? ""
     let _: Option<()> = try std.sys.Fs.remove_tree(job.dir)
     if raw.is_empty() { a.say("Couldn't reach the AI provider. Your design is unchanged.", mut c); return }
-    try {
-        let ans = std.json.decode<retina.Answer>(raw)?
-        if ans.error is .Some(e) { a.say("The AI provider said: ${e.message}", mut c); return }
-        if ans.data.is_empty() { a.say("The AI provider sent no image back.", mut c); return }
-        let bytes = std.enc.base64_decode_vec_with(ans.data[0].b64_json, .Standard, .Strict)?
-        if a.repo.dir == job.design {
-            finish_job(mut a, job, bytes, mut c)?
-        } else {
-            // They moved on while it ran: add the result to the design that asked for it.
-            let img = retina.load_picture(bytes)?
-            let repo = retina.Repo.open(job.design)?
-            let doc = repo.doc_at(repo.refs.head)?
-            let hash = retina.put_object(job.design, bytes)?
-            place_result(mut doc, job, hash, img.w.to_f32(), img.h.to_f32())
-            let _ = repo.commit(doc, "AI: ${retina.short_name(job.prompt)}")?
-            if !a.editing() { a.load_recents() }
-            a.say("The AI image is ready in ${repo.refs.title}.", mut c)
+    match if job.gemini { retina.gemini_answer(raw) } else { openai_answer(raw) } {
+        .Err(why) => a.say(why, mut c)
+        .Ok(made) => {
+            // Kept after a failure, so the words can be fixed and sent again.
+            if a.prompt.trim() == job.prompt { a.prompt = "" }
+            try {
+                let done = "AI: ${retina.short_name(job.prompt)}"
+                if a.repo.dir == job.design {
+                    let pics: Vec<retina.Picture> = []
+                    if !apply(mut a.doc, job, made, mut pics)? { a.say(NOT_SPLIT, mut c); return }
+                    for p in move pics { if a.assets.picture(p.hash) is .None { a.assets.pictures.push(move p) } }
+                    if job.split { a.layers = true }
+                    a.commit(done, mut c)
+                    retina.refresh_palette(mut a)
+                } else {
+                    // They moved on while it ran: add the result to the design that asked for it.
+                    let repo = retina.Repo.open(job.design)?
+                    let doc = repo.doc_at(repo.refs.head)?
+                    let unused: Vec<retina.Picture> = []
+                    if !apply(mut doc, job, made, mut unused)? { a.say(NOT_SPLIT, mut c); return }
+                    let _ = repo.commit(doc, done)?
+                    if !a.editing() { a.load_recents() }
+                    a.say("The AI image is ready in ${repo.refs.title}.", mut c)
+                }
+            } catch { _ => a.say("The AI provider's answer couldn't be used. Your design is unchanged.", mut c) }
         }
-    } catch { _ => a.say("The AI provider's answer wasn't an image. Your design is unchanged.", mut c) }
+    }
 }
 
-priv fn finish_job(mut a: retina.App, job: retina.Job, bytes: [u8], mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock }
-    fails { image.Error, std.sys.IoError } {
-    let img = retina.load_picture(bytes)?
-    let hash = retina.put_object(job.design, bytes)?
-    let w = img.w.to_f32()
-    let h = img.h.to_f32()
-    if a.assets.picture(hash) is .None { a.assets.pictures.push(retina.Picture.new(hash, move img)) }
-    place_result(mut a.doc, job, hash, w, h)
-    a.commit("AI: ${retina.short_name(job.prompt)}", mut c)
-    retina.refresh_palette(mut a)
+const NOT_SPLIT: str = "The AI didn't find separate parts. Try naming them, like “Split into layers: cup, spoon”."
+
+priv fn openai_answer(raw: str) -> Result<Vec<retina.Made>, str> {
+    let read: Option<retina.Answer> = try std.json.decode<retina.Answer>(raw)
+    let .Some(ans) = move read else { return .Err("The AI provider's answer couldn't be read. Your design is unchanged.") }
+    if ans.error is .Some(e) { return .Err("The AI provider said: ${e.message}") }
+    if ans.data.is_empty() { return .Err("The AI provider sent no image back.") }
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec_with(ans.data[0].b64_json, .Standard, .Strict)
+    match move bytes {
+        .Some(b) => .Ok([retina.Made { label: "", bytes: b }])
+        .None => .Err("The AI provider's answer wasn't an image. Your design is unchanged.")
+    }
+}
+
+/// Puts the result into `d`, saving its pictures with the design. `false`, with `d` untouched, when a
+/// photo that should have been split came back in one piece.
+priv fn apply(mut d: retina.Doc, job: retina.Job, made: Vec<retina.Made>, mut pics: Vec<retina.Picture>) -> bool needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    if !job.split {
+        let img = retina.load_picture(made[0].bytes)?
+        if job.clear && !retina.covers(img) {
+            if d.index_of(job.layer) is .Some(i) {
+                let was = d.layers[i].clone()
+                let (pw, ph) = job.pic
+                let (cw, ch) = job.canvas
+                let frame = if pw > 0.0 { retina.canvas_of(was, pw, ph, cw, ch) } else { was.clone() }
+                if retina.cut_out(frame, img) is .Some(got) {
+                    let (l, small) = move got
+                    l.shadow = was.shadow
+                    l.blob = retina.put_object(job.design, image.png_encode(small)?)?
+                    pics.push(retina.Picture.new(l.blob, move small))
+                    d.layers[i] = move l
+                    return true
+                }
+            }
+        }
+        let hash = retina.put_object(job.design, made[0].bytes)?
+        place_result(mut d, job, hash, img.w.to_f32(), img.h.to_f32())
+        pics.push(retina.Picture.new(hash, move img))
+        return true
+    }
+    let plate: Option<(u64, image.Image)> = .None
+    let cuts: Vec<(str, image.Image)> = []
+    for i in 0..made.len() {
+        let img = retina.load_picture(made[i].bytes)?
+        // A second full picture is only a preview of the whole.
+        if retina.covers(img) { if plate is .None { plate = .Some((i, move img)) } }
+        else { cuts.push((made[i].label.clone(), move img)) }
+    }
+    let .Some(back) = move plate else { return false }
+    if cuts.is_empty() { return false }
+    let (which, img) = move back
+    let hash = retina.put_object(job.design, made[which].bytes)?
+    place_result(mut d, job, hash, img.w.to_f32(), img.h.to_f32())
+    pics.push(retina.Picture.new(hash, move img))
+    let at = d.index_of(job.layer) ?? d.layers.len() - 1
+    let frame = d.layers[at].clone()
+    let n: u64 = 0
+    for (label, cut) in cuts {
+        let .Some(got) = retina.cut_out(frame, cut) else { continue }
+        let (l, small) = move got
+        let bytes = image.png_encode(small)?
+        l.blob = retina.put_object(job.design, bytes)?
+        n += 1
+        l.name = if label.is_empty() { "Part $n" } else { label.clone() }
+        pics.push(retina.Picture.new(l.blob, move small))
+        let _ = d.add(move l)
+        d.reorder(d.layers.len() - 1, at + n)
+    }
+    d.layers[at].name = "Background"
+    true
 }
 
 /// Swaps the picture in its frame, or adds a new layer when there was none to change.

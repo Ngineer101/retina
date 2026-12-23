@@ -392,14 +392,17 @@ priv fn ai_panel(a: retina.App, mut v: ui.View<retina.Msg>) {
             v.text("head", "Bring your own AI key", head)
             v.text("note", "Retina works fully offline without one. Your key stays in the Keychain.", note)
             v.row("ask", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                v.field("key", "OpenAI API key", a.key_text, ui.FieldSpec { h: fixed(36.0), style: input }) { move t => .KeyText(t) }
+                v.field("key", "Gemini or OpenAI API key", a.key_text, ui.FieldSpec { h: fixed(36.0), style: input }) { move t => .KeyText(t) }
                 choice(mut v, "save", "Save key", true, fixed(84.0), .SaveKey)
             }
         } else if a.job is .Some(j) {
-            v.text("head", "Creating “${retina.short_name(j.prompt)}”", head)
-            v.text("note", "Keep working. The result arrives as a new version.", note)
+            v.text("head", if j.split { "Splitting into layers" } else { "Creating “${retina.short_name(j.prompt)}”" }, head)
+            v.text("note", if j.split { "This can take a few minutes. Keep working; it arrives as a new version." } else { "Keep working. The result arrives as a new version." }, note)
         } else {
             let editing = a.ai_target() is .Some(_)
+            let gemini = a.provider() == .Gemini
+            let who = if gemini { "Gemini" } else { "your AI provider" }
+            let splitting = gemini && editing && retina.split_parts(a.prompt) is .Some(_)
             v.text("head", if editing { "Change the selected image" } else { "Create an image" }, head)
             v.row("ask", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 v.field("prompt", if editing { "What should change?" } else { "Describe the image" }, a.prompt, ui.FieldSpec { h: fixed(36.0), style: input }) { move t => .Prompt(t) }
@@ -407,15 +410,16 @@ priv fn ai_panel(a: retina.App, mut v: ui.View<retina.Msg>) {
             }
             if editing {
                 v.row("ideas", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    choice(mut v, "bg", "Remove background", false, .Hug, .Prompt("Remove the background and leave it transparent. Keep the subject exactly as it is."))
+                    if gemini && a.whole_photo() { choice(mut v, "split", "Split into layers", false, .Hug, .Prompt("Split into layers")) }
+                    choice(mut v, "bg", "Remove background", false, .Hug, .Prompt(retina.CUT_OUT))
                     choice(mut v, "tidy", "Tidy up", false, .Hug, .Prompt("Remove distracting objects and clutter. Keep everything else exactly as it is."))
                     choice(mut v, "light", "Golden hour", false, .Hug, .Prompt("Relight this photo as if taken at golden hour. Keep the composition exactly as it is."))
                 }
             }
             v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                v.text("note", if editing { "Sends this image and your words to your AI provider." } else { "Sends your words to your AI provider." }, note)
+                v.text("note", if splitting { "Add a colon to name the parts. Gemini bills each layer." } else if editing { "Sends this image and your words to $who." } else { "Sends your words to $who." }, note)
                 v.space()
-                let link = v.style(ui.Style { color: .Some(ink(SOFT)), hover_color: .Some(ink(INK)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+                let link = v.style(ui.Style { bg: .Some(ink(PANEL)), color: .Some(ink(SOFT)), hover_color: .Some(ink(INK)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
                 v.button_styled("forget", "Remove key", link, .ForgetKey)
             }
         }
@@ -654,7 +658,7 @@ priv fn film(a: retina.App, mut v: ui.View<retina.Msg>) {
                 let quiet: u64 = 0
                 for f in a.repo.refs.forks { if f.quiet { quiet += 1 } }
                 if quiet > 0 {
-                    let q = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), color: .Some(ink(SOFT)), hover_color: .Some(ink(INK)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+                    let q = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), bg: .Some(ink(PANEL)), color: .Some(ink(SOFT)), hover_color: .Some(ink(INK)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
                     v.button_styled("quiet", if a.show_quiet { "Hide undone edits" } else { "Show undone edits ($quiet)" }, q, .ShowQuiet)
                 }
                 v.space()
