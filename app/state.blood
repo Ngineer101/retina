@@ -632,12 +632,12 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         .Undo => {
             if a.caret is .Some(_) { finish_text(mut a, mut c) }
             let moved = false
-            if a.editing() { try { moved = a.repo.undo()? } catch { _ => {} } }
+            if a.editing() { try { moved = a.repo.undo()? } catch { _ => a.say("Couldn't read or save this design's history. Check the disk.", mut c) } }
             if moved { show_head(mut a, mut c) }
         }
         .Redo => {
             let moved = false
-            if a.editing() { try { moved = a.repo.redo()? } catch { _ => {} } }
+            if a.editing() { try { moved = a.repo.redo()? } catch { _ => a.say("Couldn't read or save this design's history. Check the disk.", mut c) } }
             if moved { show_head(mut a, mut c) }
         }
         .Delete => {
@@ -795,7 +795,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         .ToggleLayers => { a.layers = !a.layers }
         .Visit { fork, version } => {
             finish_text(mut a, mut c)
-            try { a.repo.visit(fork, version)? } catch { _ => {} }
+            try { a.repo.visit(fork, version)? } catch { _ => a.say("Couldn't read or save this design's history. Check the disk.", mut c) }
             show_head(mut a, mut c)
         }
         .Fork => {
@@ -810,13 +810,13 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         }
         .NameVersion(name) => {
             let head = a.repo.refs.head.clone()
-            try { a.repo.mark(head, name)? } catch { _ => {} }
+            try { a.repo.mark(head, name)? } catch { _ => a.say("Couldn't read or save this design's history. Check the disk.", mut c) }
             a.refresh_line()
         }
         .Open(p) => { a.panel = if a.panel == p { .None } else { p } }
         .Export(how) => { a.panel = .None; a.export(how, mut c) }
         .Save => a.say("Everything is already saved. Name this version in History to find it later.", mut c)
-        .Rename(t) => { try { a.repo.rename(t)? } catch { _ => {} } }
+        .Rename(t) => { try { a.repo.rename(t)? } catch { _ => a.say("Couldn't read or save this design's history. Check the disk.", mut c) } }
         .Home => {
             finish_text(mut a, mut c)
             a.repo = retina.Repo.none()

@@ -46,8 +46,13 @@ pub fn App.save_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.de
 
 pub fn App.forget_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.desktop.CredentialHost } {
     a.key = ""
-    try { ui.desktop.CredentialHost.delete(SERVICE, ACCOUNT)? } catch { _ => {} }
-    a.say("Key removed. Retina is fully offline again.", mut c)
+    let kept = false
+    try { ui.desktop.CredentialHost.delete(SERVICE, ACCOUNT)? } catch {
+        // Nothing was stored, so there is nothing left to remove.
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.Unsupported => {}
+        _ => { kept = true }
+    }
+    a.say(if kept { "The Keychain wouldn't delete the key. Remove “retina.ai” in Keychain Access." } else { "Key removed. Retina is fully offline again." }, mut c)
 }
 
 /// The selected picture, if that is what the request will change.
