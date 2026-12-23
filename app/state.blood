@@ -82,6 +82,9 @@ pub enum Msg {
     DismissAi
     Compare(str)
     ClearToast(u64)
+    CheckUpdate
+    LookUpdate(u64)
+    Restart
 }
 
 pub struct Recent { pub dir: str, pub title: str, pub head: str, pub touched_ms: u64 }
@@ -163,12 +166,22 @@ pub struct App {
     pub layers: bool = false
     pub panel: retina.Panel = .None
     pub toast: str = ""
+    /// Where this copy's updates come from; empty paths for a copy that doesn't update itself.
+    pub updater: retina.Updater = retina.Updater {}
+    /// A newer build is downloaded and goes in on the next restart.
+    pub update_ready: bool = false
+    /// Open again after quitting to update.
+    pub relaunch: bool = false
+    /// A design has been opened since launch, so restarting unasked would interrupt.
+    pub started: bool = false
     pub toast_id: u64 = 0
     pub prompt: str = ""
     pub key_text: str = ""
     /// `RETINA_AI_URL` names a server other than the usual ones.
     pub own_server: bool = false
     pub key: str = ""
+    /// The Keychain has been asked for it.
+    pub key_read: bool = false
     /// Why the key typed can't be used.
     pub key_note: str = ""
     /// The AI panel is open, in place of the adjustments.
@@ -934,8 +947,9 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         .RetryAi => a.retry_ai(mut c)
         .DismissAi => { a.outcome = .None }
         .Compare(version) => a.show_version(version, mut c)
-        .ToggleAi => { a.ai = !a.ai; a.refit(); hand_back = !a.ai; if a.ai { c.focus(prompt_id(a)) } }
+        .ToggleAi => { a.want_key(); a.ai = !a.ai; a.refit(); hand_back = !a.ai; if a.ai { c.focus(prompt_id(a)) } }
         .ShowAi => {
+            a.want_key()
             // From anywhere, back to the design the AI is working on.
             let dir = match (a.job, a.outcome) { (.Some(j), _) => j.design.clone(), (_, .Some(o)) => o.design.clone(), _ => "" }
             if !dir.is_empty() && dir != a.repo.dir { c.send(.OpenDesign(dir)) }
@@ -943,6 +957,15 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             a.refit()
         }
         .GetKey => { try { ui.desktop.open_url("https://aistudio.google.com/apikey")? } catch { _ => { a.key_note = "Couldn't open your browser. Go to aistudio.google.com/apikey." } } }
+        .CheckUpdate => a.check_update(mut c)
+        .LookUpdate(n) => a.look_update(n, mut c)
+        .Restart => {
+            if a.job is .Some(_) { a.say("The AI is still working. Retina will update when you quit.", mut c) } else {
+                finish_text(mut a, mut c)
+                a.relaunch = true
+                c.quit()
+            }
+        }
         .ClearToast(id) => { if id == a.toast_id { a.toast = "" } }
     }
     if hand_back && a.editing() { c.focus(stage_id()) }
@@ -959,6 +982,7 @@ priv fn ink_on_page(a: retina.App) -> u32 {
 }
 
 pub fn App.open_editor(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs } {
+    a.started = true
     a.sel = 0
     a.assets.pictures = []
     show_head(mut a, mut c)

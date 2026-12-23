@@ -1,5 +1,6 @@
 #!/bin/bash
 # Builds dist/Retina.app on a Mac. Needs Blood 0.0.19 and the Xcode command line tools.
+# RETINA_BUILD=<number> makes a release, which updates itself. Without it, the app stays as built.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(uname)" = Darwin ] || { echo "This builds the Mac app, so it has to run on a Mac." >&2; exit 1; }
@@ -10,6 +11,9 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fonts"
 MACOSX_DEPLOYMENT_TARGET=15.0 blood build retina.main --release -o "$app/Contents/MacOS/Retina"
 cp assets/fonts/* "$app/Contents/Resources/fonts/"
+cp scripts/update.sh "$app/Contents/Resources/update.sh"
+build="${RETINA_BUILD:-0}"
+[ "$build" = 0 ] || echo "$build" >"$app/Contents/Resources/build"
 
 icons=$(mktemp -d)/Retina.iconset
 mkdir -p "$icons"
@@ -19,7 +23,7 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Retina.icns"
 
-cat > "$app/Contents/Info.plist" <<'P'
+cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -28,8 +32,8 @@ cat > "$app/Contents/Info.plist" <<'P'
   <key>CFBundleExecutable</key><string>Retina</string>
   <key>CFBundleIconFile</key><string>Retina</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.1.$build</string>
+  <key>CFBundleVersion</key><string>$build</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>
   <key>NSHighResolutionCapable</key><true/>

@@ -44,6 +44,14 @@ pub fn load_key() -> str needs { std.sys.Env, ui.desktop.CredentialHost } {
     try { std.text.from_utf8(ui.desktop.CredentialHost.get(SERVICE, ACCOUNT)?)? } catch { _ => "" }
 }
 
+/// Reads the saved key the first time the AI panel opens: after an update macOS may ask to allow it,
+/// and that shouldn't greet someone who only wants to edit.
+pub fn App.want_key(mut a: retina.App) needs { std.sys.Env, ui.desktop.CredentialHost } {
+    if a.key_read { return }
+    a.key_read = true
+    a.key = load_key()
+}
+
 pub fn App.save_key(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { ui.desktop.CredentialHost } {
     let k = a.key_text.trim()
     if !key_ok(k) { a.key_note = "That doesn't look like an API key. Copy the whole key and try again."; return }

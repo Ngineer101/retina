@@ -1,0 +1,55 @@
+# Every push to main becomes the build that installed copies of Retina update to.
+name: Release
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Only the newest push matters.
+concurrency:
+  group: release-mac
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      BLOOD_VERSION: "0.0.19"
+      RETINA_BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            .blood
+          key: blood-0.0.19-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+            sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      - name: Check
+        run: blood check
+      - name: Test
+        run: blood test core
+      - name: Build
+        run: ./scripts/build-mac.sh
+      - name: Check that it opens and updates itself
+        run: ./scripts/test-update-mac.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: dist/shots
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Publish
+        run: ./scripts/publish-mac.sh

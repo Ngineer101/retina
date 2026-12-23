@@ -37,6 +37,10 @@ priv fn run() -> u8
             return 1
         } }
     }
+    let app = retina.App { root, assets: retina.Assets { faces, pictures: [] }, own_server: !(std.sys.Env.var("RETINA_AI_URL") is .None) }
+    app.updater = retina.find_updater()
+    // An update that was downloaded last time goes in before anything is shown.
+    if app.update_waiting() { app.install_update(true); return 0 }
     let sh = ui.Window.open(1280.0, 820.0, "Retina", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 880.0, min_h_pt: 600.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("retina: couldn't open a window")
@@ -46,7 +50,6 @@ priv fn run() -> u8
         let (_, file) = FACES[i]
         let _ = sh.font(ui.FACE_USER + i.to_u8(), "$dir/$file.ttf", 2)
     }
-    let app = retina.App { root, assets: retina.Assets { faces, pictures: [] }, key: retina.load_key(), own_server: !(std.sys.Env.var("RETINA_AI_URL") is .None) }
     app.load_recents()
     app.now_ms = std.sys.Clock.wall().ns.to_u64() / 1000000
     let w = ui.Scene.open<retina.Msg>(512, 1280.0, 820.0)
@@ -65,10 +68,15 @@ priv fn run() -> u8
         }
         app.place_file(path, mut first)
     }
+    app.begin_updates(mut first)
     let paint = retina.Painter {}
-    let start = ui.dispatch_prepare(mut w)
-    first.drain { move e => start.push(move e) }
-    ui.dispatch_commit(mut w, move start)
+    // Effects only run as part of handling input, and there has been none yet, so timers go in directly.
+    first.drain { move e =>
+        match move e {
+            .After { delay_ns, msg } => w.later.push(ui.engine.Later<retina.Msg> { due_ns: delay_ns, msg: move msg })
+            _ => {}
+        }
+    }
     let open = true
     let busy = true
     while open {
@@ -82,6 +90,7 @@ route(mut sh, if busy { 0 } else { 12 }, mut into, mut w, mut app, text)
         if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
     }
     sh.close()
+    if app.update_waiting() { app.install_update(app.relaunch) }
     0
 }
 
@@ -92,6 +101,11 @@ priv fn route(mut sh: ui.Window, wait_ms: u64, mut ev: [ui.engine.HostEvent], mu
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost } {
     if w.quit { return false }
     let n = sh.poll_window(wait_ms, mut ev, mut w, text)
+    // The window only ticks while it is being redrawn, so a timer due on a still one needs a nudge.
+    if n == 0 && w.next_deadline_ns() is .Some(due) {
+        let now = ui.WindowHost.now_ns()
+        if now >= due { ev[0] = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: now }; n = 1 }
+    }
     for i in 0..n {
         let (drv, pump) = ui.engine.RouteDriver.begin_step(mut sh, ev[i], mut w)
         loop {

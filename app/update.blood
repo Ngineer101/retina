@@ -1,0 +1,91 @@
+/// Self-updating for installed copies. `update.sh`, beside the app's fonts, does the downloading and
+/// replacing in the background; this decides when to run it and tells the person what happened.
+namespace retina
+
+pub struct Updater {
+    /// `update.sh`, or empty when this copy doesn't update itself.
+    pub script: str = ""
+    /// Where the script leaves what it found.
+    pub dir: str = ""
+    pub build: u64 = 0
+    /// Trouble has been mentioned since launch.
+    pub told: bool = false
+}
+
+const EVERY_MINUTES: i64 = 20
+/// How long to watch for a download after each check, in looks of two seconds.
+const LOOKS: u64 = 150
+
+/// Only released builds carry a build number; one built from source stays as it was built.
+pub fn find_updater() -> retina.Updater needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let me: str = std.sys.Process.self_path() ?? ""
+    let cut = me.rfind("/") ?? 0
+    let res = "${me[0..cut]}/../Resources"
+    let raw: str = std.sys.Fs.read_text("$res/build") ?? ""
+    let .Some(build) = retina.whole_number(raw.trim()) else { return retina.Updater {} }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = std.sys.Env.var("RETINA_UPDATE_HOME") ?? "$home/Library/Application Support/app.retina.editor"
+    retina.Updater { script: "$res/update.sh", dir, build }
+}
+
+/// Whether a build newer than this one is downloaded.
+pub fn App.update_waiting(a: retina.App) -> bool needs { std.sys.Fs } {
+    if a.updater.script.is_empty() { return false }
+    let raw: str = std.sys.Fs.read_text("${a.updater.dir}/ready") ?? ""
+    match retina.whole_number(raw.trim()) { .Some(n) => n > a.updater.build, .None => false }
+}
+
+/// In its own process group, so it outlives the app it replaces.
+priv fn run_updater(u: retina.Updater, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/bash")
+    for x in ["-c", "set -m; \"$@\" >/dev/null 2>&1 </dev/null &", "retina-update", "/bin/bash", u.script.clone()] { cmd.args.push(x.clone()) }
+    for x in args { cmd.args.push(x.clone()) }
+    // Nothing to do if it can't start: the next check tries again.
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+/// Replaces the app once this process has ended.
+pub fn App.install_update(a: retina.App, reopen: bool) needs { std.sys.Process } {
+    let args: Vec<str> = ["apply", "${std.sys.Process.pid()}"]
+    if reopen { args.push("open") }
+    run_updater(a.updater, args)
+}
+
+pub fn App.begin_updates(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs } {
+    if a.updater.script.is_empty() { return }
+    if std.sys.Fs.exists("${a.updater.dir}/updated") ?? false {
+        let _: Option<()> = try std.sys.Fs.remove_tree("${a.updater.dir}/updated")
+        a.say("Retina was just updated.", mut c)
+    }
+    // Left by an install that failed; the check below starts afresh.
+    tell_trouble(mut a, mut c)
+    c.after(std.time.millis(100), .CheckUpdate)
+}
+
+pub fn App.check_update(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Process } {
+    if a.update_ready { return }
+    run_updater(a.updater, ["check"])
+    c.after(std.time.millis(1000), .LookUpdate(0))
+    c.after(std.time.millis(EVERY_MINUTES * 60000), .CheckUpdate)
+}
+
+/// Says what stopped an update, once per launch.
+priv fn tell_trouble(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) -> bool needs { std.sys.Fs } {
+    let why: str = std.sys.Fs.read_text("${a.updater.dir}/trouble") ?? ""
+    if why.trim().is_empty() { return false }
+    if !a.updater.told { a.say(why.trim(), mut c) }
+    a.updater.told = true
+    true
+}
+
+pub fn App.look_update(mut a: retina.App, n: u64, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs } {
+    if a.update_ready { return }
+    if a.update_waiting() {
+        a.update_ready = true
+        // Nothing is open yet, so there is nothing to interrupt.
+        if !a.started { a.relaunch = true; c.quit() }
+        return
+    }
+    if tell_trouble(mut a, mut c) { return }
+    if n < LOOKS { c.after(std.time.millis(2000), .LookUpdate(n + 1)) }
+}

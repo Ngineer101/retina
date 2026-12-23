@@ -6,9 +6,25 @@ A fast, minimal desktop app for composing images: photos, type and shapes on an 
 
 Built in [Blood](https://github.com/anomalyco/blood) for Apple Silicon Macs on macOS 15 or later.
 
-## Build it
+## Install it
 
-You need Blood 0.0.19 and the Xcode command line tools.
+On your Mac, in a clone of this repository:
+
+```sh
+./scripts/install-mac.sh
+```
+
+That downloads the latest build and puts Retina in your Applications folder. You only do it once: **Retina updates itself after that**. When you open it, it checks for a newer build and restarts into it. If you're already working on a design, it offers a Restart button instead, and otherwise updates when you quit. Updates use the git access your Mac already has to this repository, so it can stay private.
+
+## Release it
+
+Push to `main`. The [Release workflow](.github/workflows/release.yml) tests the code, builds the app on a Mac, checks that the app opens and can update itself, and publishes it. If any step fails, nothing is published. Changes to only documentation are skipped.
+
+The app isn't signed with an Apple Developer ID, so install it with the script rather than passing the app around. After an update, macOS may ask to allow Retina to read your saved AI key.
+
+## Build it yourself
+
+You need Blood 0.0.19 and the Xcode command line tools. A build you make yourself doesn't update itself.
 
 ```sh
 ./scripts/build-mac.sh
@@ -46,7 +62,7 @@ Designs live in `~/Library/Application Support/Retina`, one folder each. Images 
 
 ## AI (optional)
 
-Retina makes no network requests unless you add your own API key and send a request. The key is kept in the macOS Keychain. It takes a [Gemini key](https://aistudio.google.com/apikey) or an OpenAI key and tells them apart by how they start. Image models are paid, and each picture made is billed by the provider.
+Apart from checking for updates, Retina makes no network requests unless you add your own API key and send a request. The key is kept in the macOS Keychain. It takes a [Gemini key](https://aistudio.google.com/apikey) or an OpenAI key and tells them apart by how they start. Image models are paid, and each picture made is billed by the provider.
 
 Click the sparkle button (or press `A`) to open the AI panel. It helps you get a key the first time, then says which image it will change. You can:
 

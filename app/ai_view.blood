@@ -60,7 +60,7 @@ priv fn setup(a: retina.App, mut v: ui.View<retina.Msg>) {
     v.on_key(.Enter, ui.Mods {}, .SaveKey)
     if !a.key_note.is_empty() { words(mut v, "wrong", a.key_note, 12.0, false, BAD) }
     main_button(mut v, "save", "Save key", !a.key_text.is_empty(), .SaveKey)
-    words(mut v, "private", "The key stays in your Keychain. Without one, Retina never goes online.", 12.0, false, SOFT)
+    words(mut v, "private", "The key stays in your Keychain. Without one, Retina only goes online to check for updates.", 12.0, false, SOFT)
 }
 
 /// What will change, the words, and shortcuts for common changes.

@@ -88,7 +88,23 @@ pub fn draw(a: retina.App, mut v: ui.View<retina.Msg>) {
             home(a, mut v)
             if a.job is .Some(_) || a.outcome is .Some(_) { v.col("pill-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(20.0) }) { mut v => retina.ai_pill(a, mut v) } }
         }
+        if a.update_ready { update_pill(a, mut v) }
         if !a.toast.is_empty() { toast(a, mut v) }
+    }
+}
+
+/// Offers the new version without getting in the way; it also goes in when they quit.
+priv fn update_pill(a: retina.App, mut v: ui.View<retina.Msg>) {
+    // Between the title and the buttons, where nothing else sits.
+    v.col("update-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let s = card(mut v, 5.0, 14.0)
+        v.row("update", ui.Box { style: s, w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.spacer("in", fixed(4.0), fixed(1.0))
+            let t = type_of(mut v, 12.5, false, INK)
+            v.text("what", "A new version is ready", t)
+            choice(mut v, "restart", "Restart", true, fixed(74.0), .Restart)
+        }
+        solid(mut v)
     }
 }
 
