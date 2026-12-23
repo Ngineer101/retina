@@ -20,9 +20,13 @@ jobs:
     timeout-minutes: 45
     env:
       BLOOD_VERSION: "0.0.19"
-      RETINA_BUILD: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Counts commits, so it keeps growing even if the repository moves.
+      - name: Number the build
+        run: echo "RETINA_BUILD=$(git rev-list --count HEAD)" >>"$GITHUB_ENV"
       - uses: actions/cache@v4
         with:
           path: |
