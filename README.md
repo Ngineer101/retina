@@ -92,4 +92,6 @@ blood test core      # documents, text, rendering, history
 - `core/` is the engine: the document, type layout, the renderer and version history. It has no UI.
 - `app/` is the window: `state.blood` holds every action, `view.blood` draws, `main.blood` runs the loop.
 
-The bundled fonts are under the SIL Open Font License; the licences are beside them in `assets/fonts`.
+## License
+
+Retina is under the [MIT License](LICENSE). The bundled fonts are under the SIL Open Font License; the licences are beside them in `assets/fonts`.
