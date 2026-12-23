@@ -17,7 +17,7 @@ concurrency:
 jobs:
   mac:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       BLOOD_VERSION: "0.0.19"
     steps:
@@ -57,5 +57,38 @@ jobs:
           path: dist/shots
           if-no-files-found: ignore
           retention-days: 7
-      - name: Publish
+      - name: Look for signing secrets
+        id: signing
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+        run: |
+          if [ -n "$MACOS_CERTIFICATE" ]; then echo "on=yes" >>"$GITHUB_OUTPUT"
+          else echo "::notice::Not signed: run scripts/setup-signing.sh to release to everyone."; fi
+      - name: Sign and notarize
+        if: steps.signing.outputs.on == 'yes'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: ./scripts/sign-mac.sh
+      - name: Make the disk image
+        if: steps.signing.outputs.on != 'yes'
+        run: ./scripts/make-dmg.sh
+      - name: Publish to installed copies
         run: ./scripts/publish-mac.sh
+      # Only signed builds are offered as downloads: a Mac refuses to open the others.
+      - name: Publish the download
+        if: steps.signing.outputs.on == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp dist/Retina.app/Contents/Resources/build dist/build
+          tag="v0.1.$RETINA_BUILD"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/Retina.dmg dist/Retina.tar.gz dist/build --clobber
+          else
+            gh release create "$tag" dist/Retina.dmg dist/Retina.tar.gz dist/build \
+              --target "$GITHUB_SHA" --title "Retina 0.1.$RETINA_BUILD" --notes "$(git log -1 --format=%B | sed '/^Co-Authored-By:/d; /^Claude-Session:/d')" --latest
+          fi

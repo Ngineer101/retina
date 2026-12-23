@@ -20,7 +20,17 @@ That downloads the latest build and puts Retina in your Applications folder. You
 
 Push to `main`. The [Release workflow](.github/workflows/release.yml) tests the code, builds the app on a Mac, checks that the app opens and can update itself, and publishes it. If any step fails, nothing is published. Changes to only documentation are skipped.
 
-The app isn't signed with an Apple Developer ID, so install it with the script rather than passing the app around. After an update, macOS may ask to allow Retina to read your saved AI key.
+### Signing
+
+Releases that anyone can download need an Apple Developer account. Set it up once, on your Mac:
+
+```sh
+./scripts/setup-signing.sh
+```
+
+It walks you through Apple's two pages, checks the results and saves them as this repository's GitHub secrets. From then on, each release is signed, notarized by Apple and published as `Retina.dmg` on the [Releases page](https://github.com/ngineer101/retina/releases/latest). Copies downloaded from there update themselves from the same page, which needs this repository to be public, and accept only updates signed by the same developer.
+
+Without signing, releases still reach copies installed with the script, but there's no download.
 
 ## Build it yourself
 

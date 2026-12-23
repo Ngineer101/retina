@@ -19,6 +19,8 @@ const LOOKS: u64 = 150
 /// Only released builds carry a build number; one built from source stays as it was built.
 pub fn find_updater() -> retina.Updater needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let me: str = std.sys.Process.self_path() ?? ""
+    // Opened straight from the disk image, where it can't be replaced.
+    if me.starts_with("/Volumes/") || me.contains("/AppTranslocation/") { return retina.Updater {} }
     let cut = me.rfind("/") ?? 0
     let res = "${me[0..cut]}/../Resources"
     let raw: str = std.sys.Fs.read_text("$res/build") ?? ""

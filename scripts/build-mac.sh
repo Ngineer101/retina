@@ -13,7 +13,11 @@ MACOSX_DEPLOYMENT_TARGET=15.0 blood build retina.main --release -o "$app/Content
 cp assets/fonts/* "$app/Contents/Resources/fonts/"
 cp scripts/update.sh "$app/Contents/Resources/update.sh"
 build="${RETINA_BUILD:-0}"
-[ "$build" = 0 ] || echo "$build" >"$app/Contents/Resources/build"
+if [ "$build" != 0 ]; then
+  echo "$build" >"$app/Contents/Resources/build"
+  # Where a downloaded copy looks for newer ones.
+  echo "https://github.com/${GITHUB_REPOSITORY:-ngineer101/retina}/releases/latest/download" >"$app/Contents/Resources/releases"
+fi
 
 icons=$(mktemp -d)/Retina.iconset
 mkdir -p "$icons"
@@ -39,6 +43,7 @@ cat > "$app/Contents/Info.plist" <<P
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 P
-# Signed for this Mac only. Sharing the app with others needs a Developer ID and notarization.
-codesign --force --sign - "$app"
+# Signed for this Mac only; scripts/sign-mac.sh signs it for everyone. The hardened runtime that Apple
+# asks for is on here too, so that tests run what is released.
+codesign --force --options runtime --sign - "$app"
 echo "Built $app"

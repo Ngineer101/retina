@@ -5,8 +5,8 @@
 #   update.sh apply PID [open]    once process PID has ended, install it; then open the app again
 #   update.sh install DIR         first install, into DIR/Retina.app
 #
-# Builds are published by .github/workflows/release.yml to refs/retina/mac in the app's own
-# repository. They are fetched with the git access this Mac already has, so nothing here holds a key.
+# A copy put here by install-mac.sh fetches from the app's repository (refs/retina/mac) with the git
+# access this Mac already has. A downloaded copy, which has no such access, uses the public releases.
 set -euo pipefail
 
 REF=refs/retina/mac
@@ -21,41 +21,69 @@ export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15"
 number() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
 trouble() { echo "$1" >"$home/trouble"; echo "$1" >&2; exit 1; }
 
+# Being offline is normal and passes by itself.
+offline() { case "$1" in *resolve*|*"timed out"*|*unreachable*|*"onnection refused"*|*"onnect to"*|*"network"*) return 0 ;; esac; return 1; }
+
+# Whether $1 comes from whoever signed this copy. One signed for a single Mac names no team.
+trusted() {
+  local team
+  codesign --verify --deep --strict "$1" || return 1
+  team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p' || true)"
+  case "$team" in ''|"not set") return 0 ;; esac
+  codesign --verify -R "=anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$1"
+}
+
 # Leaves the newest build in $home/staged and its number in $home/ready, if it is newer than $1.
 fetch() {
-  local have="$1" url sha said work want
-  [ -s "$home/source" ] || trouble "Retina doesn't know where its updates are. Run scripts/install-mac.sh again."
-  url="$(cat "$home/source")"
-  if ! said="$(git ls-remote "$url" "$REF" 2>&1)"; then
-    # Being offline is normal and passes by itself.
-    case "$said" in *resolve*|*"timed out"*|*unreachable*|*"onnection refused"*|*"onnect to"*|*"network"*) return 0 ;; esac
-    trouble "Couldn't get updates: git on this Mac can't open Retina's repository."
+  local have="$1" from="" web="" mark said work want
+  if [ -s "$home/source" ]; then
+    from="$(cat "$home/source")"
+    if ! said="$(git ls-remote "$from" "$REF" 2>&1)"; then
+      if offline "$said"; then return 0; fi
+      trouble "Couldn't get updates: git on this Mac can't open Retina's repository."
+    fi
+    mark="$(printf '%s\n' "$said" | awk -v r="$REF" '$2 == r { print $1 }')"
+  else
+    web="${RETINA_RELEASES:-$(cat "$here/releases" 2>/dev/null || true)}"
+    [ -n "$web" ] || trouble "Retina doesn't know where its updates are. Download it again to fix this."
+    # No release yet looks the same as no connection, and neither needs saying.
+    mark="$(curl -fsSL --max-time 30 "$web/build" 2>/dev/null)" || return 0
+    number "$mark" || return 0
   fi
-  sha="$(printf '%s\n' "$said" | awk -v r="$REF" '$2 == r { print $1 }')"
-  [ -n "$sha" ] || return 0
-  if [ "$(cat "$home/seen" 2>/dev/null)" = "$sha $have" ]; then return 0; fi
-  if [ -d "$home/staged" ] && [ "$(cat "$home/staged-from" 2>/dev/null)" = "$sha" ] && [ -s "$home/ready" ]; then return 0; fi
+  [ -n "$mark" ] || return 0
+  if [ "$(cat "$home/seen" 2>/dev/null)" = "$mark $have" ]; then return 0; fi
+  if [ -d "$home/staged" ] && [ "$(cat "$home/staged-from" 2>/dev/null)" = "$mark" ] && [ -s "$home/ready" ]; then return 0; fi
 
   work="$(mktemp -d "$home/work.XXXXXX")"
   # shellcheck disable=SC2064
   trap "rm -rf '$work'" EXIT
-  git init -q --bare "$work/git"
-  git -C "$work/git" fetch -q --depth 1 --no-tags "$url" "$REF" || return 0
-  want="$(git -C "$work/git" show FETCH_HEAD:build)"
+  if [ -n "$from" ]; then
+    git init -q --bare "$work/git"
+    git -C "$work/git" fetch -q --depth 1 --no-tags "$from" "$REF" || return 0
+    want="$(git -C "$work/git" show FETCH_HEAD:build)"
+  else
+    want="$mark"
+  fi
   number "$want" || trouble "The published update is damaged."
   if [ "$want" -le "$have" ]; then
     rm -rf "$home/ready" "$home/staged"
-    echo "$sha $have" >"$home/seen"
+    echo "$mark $have" >"$home/seen"
     return 0
   fi
   # A build that couldn't be installed once isn't tried again.
   if [ "$(cat "$home/failed" 2>/dev/null)" = "$want" ]; then return 0; fi
-  git -C "$work/git" show FETCH_HEAD:Retina.tar.gz | tar -xzf - -C "$work"
-  codesign --verify --deep --strict "$work/Retina.app" || trouble "The published update is damaged."
-  [ "$(cat "$work/Retina.app/Contents/Resources/build")" = "$want" ] || trouble "The published update is damaged."
+  if [ -n "$from" ]; then
+    git -C "$work/git" show FETCH_HEAD:Retina.tar.gz >"$work/Retina.tar.gz"
+  else
+    curl -fsSL --max-time 900 "$web/Retina.tar.gz" -o "$work/Retina.tar.gz" || return 0
+  fi
+  tar -xzf "$work/Retina.tar.gz" -C "$work" || trouble "The published update is damaged."
+  trusted "$work/Retina.app" || trouble "The update wasn't signed by Retina's developer, so it wasn't installed."
+  # A release published halfway through a download: the next check gets it whole.
+  [ "$(cat "$work/Retina.app/Contents/Resources/build")" = "$want" ] || return 0
   rm -rf "$home/ready" "$home/staged"
   mv "$work/Retina.app" "$home/staged"
-  echo "$sha" >"$home/staged-from"
+  echo "$mark" >"$home/staged-from"
   echo "$want" >"$home/ready.new"
   mv "$home/ready.new" "$home/ready"
 }
@@ -66,7 +94,7 @@ place() {
   dir="$(dirname "$at")"
   new="$dir/.Retina-new-$$.app"
   old="$dir/.Retina-old-$$.app"
-  if ! cp -R "$home/staged" "$new" || ! codesign --verify --deep --strict "$new"; then rm -rf "$new"; return 1; fi
+  if ! cp -R "$home/staged" "$new" || ! trusted "$new"; then rm -rf "$new"; return 1; fi
   if [ -e "$at" ]; then mv "$at" "$old" || { rm -rf "$new"; return 1; }; fi
   if ! mv "$new" "$at"; then
     if [ -e "$old" ]; then mv "$old" "$at"; fi
@@ -81,6 +109,8 @@ main() {
   chmod 700 "$home"
   case "${1:-}" in
     check)
+      # Opened straight from the download, where it can't be replaced.
+      case "$app" in */AppTranslocation/*|/Volumes/*) exit 0 ;; esac
       rm -f "$home/trouble"
       fetch "$(cat "$here/build")"
       ;;
@@ -97,7 +127,7 @@ main() {
           echo "updated" >"$home/updated"
         else
           cat "$home/ready" >"$home/failed"
-          echo "An update couldn't be installed. Run scripts/install-mac.sh to install it." >"$home/trouble"
+          echo "An update couldn't be installed. Download Retina again to get it." >"$home/trouble"
         fi
         rm -rf "$home/ready" "$home/staged"
       fi
