@@ -27,6 +27,7 @@ The app isn't signed with an Apple Developer ID, so install it with the script r
 You need Blood 0.0.19 and the Xcode command line tools. A build you make yourself doesn't update itself.
 
 ```sh
+blood pkg fetch   # once, in a new clone
 ./scripts/build-mac.sh
 open dist/Retina.app
 ```
