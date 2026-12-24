@@ -1,0 +1,70 @@
+namespace retina
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read("core/fixtures/$name") ?? [] }
+
+/// Whether the first pixels of a file come out as `want`, give or take one step for rounding.
+priv fn comes_out(name: str, want: [(u8, u8, u8)]) -> bool needs { std.sys.Fs } {
+    let read: Option<image.Image> = try retina.load_picture(fixture(name))
+    let .Some(img) = move read else { return false }
+    for n in 0..want.len {
+        let (r, g, b) = want[n]
+        if apart_by(img.pixels[n * 4], r.to_u64()) > 1 || apart_by(img.pixels[n * 4 + 1], g.to_u64()) > 1 || apart_by(img.pixels[n * 4 + 2], b.to_u64()) > 1 || img.pixels[n * 4 + 3] != 255 { return false }
+    }
+    true
+}
+
+// What these should be was worked out with LittleCMS, relative to the white of the page.
+test "wide color photos come out in their true colors" {
+    provide { std.sys.Host } {
+        assert comes_out("p3.png", [(216, 69, 50), (0, 183, 78), (29, 71, 208), (255, 0, 0), (0, 255, 0), (128, 128, 128), (238, 188, 167), (19, 24, 31)])
+        assert comes_out("adobe.png", [(230, 79, 56), (0, 181, 83), (2, 68, 205), (255, 0, 0), (0, 255, 0), (129, 129, 129), (244, 191, 171), (10, 17, 24)])
+        assert comes_out("table.png", [(226, 90, 69), (0, 196, 99), (41, 89, 218), (255, 0, 0), (0, 255, 0), (146, 146, 146), (242, 200, 182), (24, 32, 41)])
+        assert comes_out("p3.webp", [(216, 69, 50)])
+        // A JPEG is a step or so off before its profile is read.
+        let read: Option<image.Image> = try retina.load_picture(fixture("p3.jpg"))
+        match move read { .Some(m) => { assert m.pixels[0] > 212 && m.pixels[1] < 73 && m.pixels[2] < 54 }, .None => { assert false } }
+    }
+}
+
+test "a photo already in sRGB isn't touched" {
+    provide { std.sys.Host } {
+        match retina.Profile.read(retina.profile_bytes(fixture("srgb.png"))) {
+            .Some(p) => {
+                let px: Vec<u8> = [200, 80, 60, 255, 20, 24, 30, 128]
+                assert !p.settle(mut px) && px == [200u8, 80, 60, 255, 20, 24, 30, 128]
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "transparency survives" {
+    provide { std.sys.Host } {
+        match retina.Profile.read(retina.profile_bytes(fixture("p3.png"))) {
+            .Some(p) => {
+                let px: Vec<u8> = [200, 80, 60, 77, 0, 0, 0, 0]
+                assert p.settle(mut px) && px[3] == 77 && px[7] == 0
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "damaged profiles are left out, never trusted" {
+    provide { std.sys.Host } {
+        for name in ["p3.jpg", "p3.png", "p3.webp", "table.png"] {
+            let b = fixture(name)
+            for n in 0..std.num.min(b.len(), 700) { let _ = retina.profile_bytes(b[0..n]) }
+            let icc = retina.profile_bytes(b)
+            assert icc.len() > 400
+            for n in 0..std.num.min(icc.len(), 700) { let _ = retina.Profile.read(icc[0..n]) }
+            // Every number in it made as large as it goes.
+            for n in 0..std.num.min(icc.len() / 4, 170) {
+                let bad = icc.clone()
+                for k in 0..4u64 { bad[n * 4 + k] = 255 }
+                if retina.Profile.read(bad) is .Some(p) { let px: Vec<u8> = [200, 80, 60, 255]; let _ = p.settle(mut px); assert px.len() == 4 }
+            }
+        }
+        assert retina.Profile.read([]) is .None && retina.profile_bytes([]).is_empty()
+    }
+}

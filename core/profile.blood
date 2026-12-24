@@ -1,0 +1,201 @@
+/// Color profiles. A photo from a phone or a camera can hold a wider range of colors than sRGB, and
+/// says so in a profile; read as sRGB, it would look dull. Retina draws in sRGB, so pictures are
+/// brought into it as they are read. The original file is kept as it was.
+namespace retina
+
+/// What a profile says: how light each of the 256 steps of red, green and blue is, and what those
+/// lights are in linear sRGB, by rows.
+pub struct Profile { pub tone: Vec<f32>, pub to: [f32; 9] }
+
+/// Profiles are a few kilobytes; ones for printers reach some megabytes, and those aren't for photos.
+const MOST_PROFILE: u64 = 4194304
+
+/// Linear sRGB from the light a profile measures by, which is that of D50.
+const FROM_D50: [f32; 9] = [3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.0334540, 0.0719453, -0.2289914, 1.4052427]
+
+priv fn be16(b: [u8], at: u64) -> u64 { if at + 2 > b.len { 0 } else { (b[at].to_u64() << 8) | b[at + 1].to_u64() } }
+priv fn be32(b: [u8], at: u64) -> u64 { (be16(b, at) << 16) | be16(b, at + 2) }
+priv fn le32(b: [u8], at: u64) -> u64 { if at + 4 > b.len { 0 } else { b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24) } }
+priv fn is_at(b: [u8], at: u64, word: str) -> bool { at + word.len() <= b.len && b[at..at + word.len()] == std.bytes.of_str(word) }
+/// The signed number with 16 bits after the point that profiles are written in.
+priv fn fixed16(b: [u8], at: u64) -> f32 {
+    let v = be32(b, at).to_f32()
+    (if v >= 2147483648.0 { v - 4294967296.0 } else { v }) / 65536.0
+}
+
+/// The profile inside a JPEG, PNG or WebP file; empty when there is none.
+pub fn profile_bytes(b: [u8]) -> Vec<u8> {
+    if b.len > 3 && b[0] == 0xff && b[1] == 0xd8 { return jpeg_profile(b) }
+    if is_at(b, 1, "PNG") { return png_profile(b) }
+    if is_at(b, 0, "RIFF") && is_at(b, 8, "WEBP") {
+        let at: u64 = 12
+        while at + 8 <= b.len {
+            let len = le32(b, at + 4)
+            if len > b.len - at - 8 { break }
+            if is_at(b, at, "ICCP") { return b[at + 8..at + 8 + len].to_vec() }
+            at += 8 + len + (len & 1)
+        }
+    }
+    []
+}
+
+/// A JPEG holds it in numbered parts, as one is too small for the larger ones.
+priv fn jpeg_profile(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in 1..256u64 {
+        let found = false
+        let at: u64 = 2
+        while at + 4 <= b.len && b[at] == 0xff && b[at + 1] != 0xda {
+            // Any number of these may stand before a marker.
+            if b[at + 1] == 0xff { at += 1; continue }
+            let end = at + 2 + be16(b, at + 2)
+            if end > b.len || end < at + 4 { break }
+            if b[at + 1] == 0xe2 && end >= at + 18 && is_at(b, at + 4, "ICC_PROFILE") && b[at + 16].to_u64() == part {
+                if out.len() + end - at - 18 > MOST_PROFILE { return [] }
+                for i in at + 18..end { out.push(b[i]) }
+                if part >= b[at + 17].to_u64() { return out }
+                found = true
+                break
+            }
+            at = end
+        }
+        // One part short is no profile.
+        if !found { return [] }
+    }
+    []
+}
+
+priv fn png_profile(b: [u8]) -> Vec<u8> {
+    let at: u64 = 8
+    while at + 12 <= b.len {
+        let len = be32(b, at)
+        if len > b.len - at - 12 || is_at(b, at + 4, "IDAT") || is_at(b, at + 4, "sRGB") { break }
+        if is_at(b, at + 4, "iCCP") {
+            let end = at + 8 + len
+            let i = at + 8
+            while i < end && b[i] != 0 { i += 1 }
+            // Past the name are how it is packed and two bytes about that.
+            if i + 4 >= end { return [] }
+            let got: Option<Vec<u8>> = try std.compress.deflate.inflate_raw(b[i + 4..end], MOST_PROFILE)
+            return got ?? []
+        }
+        at += 12 + len
+    }
+    []
+}
+
+/// Understands the profiles photos come with: three lights and a tone curve for each. `.None` for the
+/// kinds that describe printers and gray scales.
+pub fn Profile.read(b: [u8]) -> Option<retina.Profile> {
+    if b.len < 132 || !is_at(b, 36, "acsp") || !is_at(b, 16, "RGB ") || !is_at(b, 20, "XYZ ") { return .None }
+    let xyz: [f32; 9] = [0.0; 9]
+    let tone: Vec<f32> = []
+    let lights: [str; 3] = ["rXYZ", "gXYZ", "bXYZ"]
+    let curves: [str; 3] = ["rTRC", "gTRC", "bTRC"]
+    for n in 0..3u64 {
+        let (at, len) = tag(b, lights[n])
+        if len < 20 || !is_at(b, at, "XYZ ") { return .None }
+        for k in 0..3u64 { xyz[k * 3 + n] = fixed16(b, at + 8 + k * 4) }
+        let (from, size) = tag(b, curves[n])
+        if size < 12 || !read_tone(b[from..from + size], mut tone) { return .None }
+    }
+    let to: [f32; 9] = [0.0; 9]
+    for r in 0..3u64 { for c in 0..3u64 { for k in 0..3u64 { to[r * 3 + c] += FROM_D50[r * 3 + k] * xyz[k * 3 + c] } } }
+    .Some(retina.Profile { tone, to })
+}
+
+/// Where a tag's data is and how long; a length of 0 when it is missing or runs past the end.
+priv fn tag(b: [u8], name: str) -> (u64, u64) {
+    for i in 0..std.num.min(be32(b, 128), 100) {
+        let at = 132 + i * 12
+        if is_at(b, at, name) {
+            let (from, len) = (be32(b, at + 4), be32(b, at + 8))
+            return if from + len <= b.len { (from, len) } else { (0, 0) }
+        }
+    }
+    (0, 0)
+}
+
+priv fn read_tone(t: [u8], mut out: Vec<f32>) -> bool {
+    if is_at(t, 0, "curv") {
+        let n = be32(t, 8)
+        if 12 + n * 2 > t.len { return false }
+        for i in 0..256u64 {
+            let v = i.to_f32() / 255.0
+            if n == 1 { v = std.f32.pow(v, be16(t, 12).to_f32() / 256.0) }
+            if n > 1 {
+                let x = v * (n - 1).to_f32()
+                let k = std.num.min(x.to_u64(), n - 2)
+                let (lo, hi) = (be16(t, 12 + k * 2).to_f32(), be16(t, 14 + k * 2).to_f32())
+                v = (lo + (hi - lo) * (x - k.to_f32())) / 65535.0
+            }
+            out.push(v)
+        }
+        return true
+    }
+    if !is_at(t, 0, "para") { return false }
+    let kind = be16(t, 8)
+    let counts: [u64; 5] = [1, 3, 4, 5, 7]
+    if kind > 4 || 12 + counts[kind] * 4 > t.len { return false }
+    let p: [f32; 7] = [0.0; 7]
+    for i in 0..counts[kind] { p[i] = fixed16(t, 12 + i * 4) }
+    let (g, a, b, c, d) = (p[0], if kind == 0 { 1.0 } else { p[1] }, p[2], p[3], p[4])
+    for i in 0..256u64 {
+        let x = i.to_f32() / 255.0
+        let power = std.f32.pow(std.f32.max(a * x + b, 0.0), g)
+        out.push(std.f32.clamp(match kind {
+            0 => power
+            1 => if a * x + b >= 0.0 { power } else { 0.0 }
+            2 => if a * x + b >= 0.0 { power + c } else { c }
+            3 => if x >= d { power } else { c * x }
+            _ => if x >= d { power + p[5] } else { c * x + p[6] }
+        }, 0.0, 1.0))
+    }
+    true
+}
+
+const STEPS: f32 = 16383.0
+
+/// Brings pixels into sRGB. What it can't hold becomes the nearest it can. `false`, with nothing
+/// changed, when the profile is sRGB in all but name.
+pub fn Profile.settle(p: retina.Profile, mut px: Vec<u8>) -> bool {
+    let code: Vec<u8> = Vec.with_capacity(16384)
+    for i in 0..16384u64 {
+        let v = i.to_f32() / STEPS
+        code.push(((if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u8())
+    }
+    // Every gray and the strongest colors tell.
+    let same = true
+    for i in 0..256u64 {
+        let (r, g, b) = p.turn(code.view_of(), i, i, i)
+        for v in [r, g, b] { if apart_by(v, i) > 1 { same = false } }
+    }
+    for n in 1..7u64 {
+        let (r0, g0, b0) = ((n & 1) * 200, (n >> 1 & 1) * 200, (n >> 2) * 200)
+        let (r, g, b) = p.turn(code.view_of(), r0, g0, b0)
+        if apart_by(r, r0) > 2 || apart_by(g, g0) > 2 || apart_by(b, b0) > 2 { same = false }
+    }
+    if same { return false }
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let (r, g, b) = p.turn(code.view_of(), px[i].to_u64(), px[i + 1].to_u64(), px[i + 2].to_u64())
+        px[i] = r
+        px[i + 1] = g
+        px[i + 2] = b
+        i += 4
+    }
+    true
+}
+
+priv fn apart_by(a: u8, b: u64) -> u64 { let v = a.to_u64(); if v > b { v - b } else { b - v } }
+
+@inline(always)
+priv fn Profile.turn(p: retina.Profile, code: [u8], r0: u64, g0: u64, b0: u64) -> (u8, u8, u8) {
+    let t = p.tone.view_of()
+    let (r, g, b) = (t[r0], t[256 + g0], t[512 + b0])
+    (
+        code[(std.f32.clamp(p.to[0] * r + p.to[1] * g + p.to[2] * b, 0.0, 1.0) * STEPS + 0.5).to_u32().to_u64()],
+        code[(std.f32.clamp(p.to[3] * r + p.to[4] * g + p.to[5] * b, 0.0, 1.0) * STEPS + 0.5).to_u32().to_u64()],
+        code[(std.f32.clamp(p.to[6] * r + p.to[7] * g + p.to[8] * b, 0.0, 1.0) * STEPS + 0.5).to_u32().to_u64()]
+    )
+}

@@ -46,7 +46,7 @@ To open images from the terminal, pass their paths: `dist/Retina.app/Contents/Ma
 
 ## Use it
 
-Add PNG, JPEG, HEIC, WebP, GIF and BMP images. HEIC photos, as iPhones take them, are converted to high-quality JPEGs as they come in.
+Add PNG, JPEG, HEIC, WebP, GIF and BMP images. HEIC photos, as iPhones take them, are converted to high-quality JPEGs as they come in. Photos with a wider range of colors, such as Display P3 and Adobe RGB, are shown and exported in their true colors as sRGB; the original file is kept as it was.
 
 | Do this | Like this |
 | --- | --- |

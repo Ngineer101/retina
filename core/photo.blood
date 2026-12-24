@@ -4,11 +4,12 @@ namespace retina
 /// The largest image a layer takes: 64 megapixels, past current phone and most camera sensors.
 pub const MAX_PIXELS: u64 = 64000000
 
-/// Decodes any supported format, upright.
+/// Decodes any supported format, upright and in sRGB.
 pub fn load_picture(bytes: [u8]) -> image.Image fails { image.Error } {
     let caps = image.Caps.default()
     caps.max_pixels = MAX_PIXELS
     let img = image.decode(bytes, caps)?
+    if retina.Profile.read(retina.profile_bytes(bytes)) is .Some(p) { let _ = p.settle(mut img.pixels) }
     upright(move img, orientation(bytes))
 }
 
