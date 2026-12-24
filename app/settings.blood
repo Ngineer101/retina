@@ -1,0 +1,69 @@
+/// Settings: which version this is, and whether there is a newer one.
+namespace retina
+
+const GOOD_INK: u32 = 0x4cc38a
+
+/// What reaches the rest of the app while Settings are open: only what goes on by itself.
+pub fn App.settings_message(mut a: retina.App, move m: retina.Msg, mut c: ui.Cmds<retina.Msg>) -> Option<retina.Msg> {
+    match m {
+        .Escape | .Settings(_) => { a.settings = false; return .None }
+        // A drag or a key held down as they opened still has to end.
+        .Release | .KeyUp { .. } | .KeepSolid(_) | .StartAi(_) | .PollAi(_) | .LandAi(_) | .Sweep(_) | .ClearToast(_)
+        | .CheckUpdate | .LookUpdate(_) | .CheckNow | .LookNow(_) | .Restart => return .Some(move m)
+        _ => {}
+    }
+    .None
+}
+
+pub fn settings_panel(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.55)) })
+    v.rect("settings-dim", ui.Box { style: dim, w: .Fill, h: .Fill })
+    // A press beside the panel puts it away.
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => .Send(.Settings(false))
+            .Wheel { .. } | .Move => .Take
+            _ => .Pass
+        }
+    }
+    v.col("settings-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let s = card(mut v, 18.0, 20.0)
+        v.col("settings", ui.Box { style: s, w: fixed(400.0), h: .Hug, gap: 16.0 }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                let t = type_of(mut v, 15.0, true, INK)
+                v.text("title", "Settings", t)
+                v.space()
+                tool(mut v, "close", "Close Settings", .Close, 26.0, false, true, .Settings(false))
+            }
+            let u = a.updater
+            v.row("version", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    let n = type_of(mut v, 13.5, true, INK)
+                    v.text("name", if u.build == 0 { "Retina, built from source" } else { "Retina ${retina.version_name(u.build)}" }, n)
+                    let (say, rgb) = news(a)
+                    let q = type_of(mut v, 12.5, false, rgb)
+                    v.text_box("news", say, .Fill, .Hug, q)
+                }
+                if a.update_ready { choice(mut v, "restart", "Restart", true, fixed(86.0), .Restart) }
+                else if a.checking is .Looking || a.checking is .Loading {
+                    v.col("busy", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 16.0, ink(BLUE)) }
+                } else if !u.script.is_empty() { choice(mut v, "check", "Check for updates", false, fixed(140.0), .CheckNow) }
+            }
+        }
+        solid(mut v)
+    }
+}
+
+/// How things stand with updates, in a sentence, and its color.
+priv fn news(a: retina.App) -> (str, u32) {
+    if a.update_ready { return ("Version ${retina.version_name(a.next_build)} is ready. Restart to use it.", INK) }
+    if a.updater.loose { return ("Move Retina to your Applications folder to get updates.", SOFT) }
+    if a.updater.script.is_empty() { return ("This copy doesn't update itself.", SOFT) }
+    match a.checking {
+        .No => ("Updates install by themselves.", SOFT)
+        .Looking => ("Checking for updates…", SOFT)
+        .Loading => ("Downloading a new version…", SOFT)
+        .Current => ("You have the latest version.", GOOD_INK)
+        .Failed(why) => (why.clone(), 0xff9f8f)
+    }
+}

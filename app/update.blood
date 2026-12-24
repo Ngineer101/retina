@@ -10,7 +10,18 @@ pub struct Updater {
     pub build: u64 = 0
     /// Trouble has been mentioned since launch.
     pub told: bool = false
+    /// Opened from the disk image, or from where macOS puts downloads it doesn't trust yet.
+    pub loose: bool = false
 }
+
+/// Where a check for updates that the person asked for has got to.
+pub enum Checking {
+    No, Looking, Loading, Current
+    Failed(str)
+}
+
+/// As in the app's Info.plist, which `build-mac.sh` writes.
+pub fn version_name(build: u64) -> str { "0.1.$build" }
 
 const EVERY_MINUTES: i64 = 20
 /// How long to watch for a download after each check, in looks of two seconds.
@@ -19,22 +30,25 @@ const LOOKS: u64 = 150
 /// Only released builds carry a build number; one built from source stays as it was built.
 pub fn find_updater() -> retina.Updater needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let me: str = std.sys.Process.self_path() ?? ""
-    // Opened straight from the disk image, where it can't be replaced.
-    if me.starts_with("/Volumes/") || me.contains("/AppTranslocation/") { return retina.Updater {} }
     let cut = me.rfind("/") ?? 0
     let res = "${me[0..cut]}/../Resources"
     let raw: str = std.sys.Fs.read_text("$res/build") ?? ""
     let .Some(build) = retina.whole_number(raw.trim()) else { return retina.Updater {} }
+    // There it can't be replaced.
+    if me.starts_with("/Volumes/") || me.contains("/AppTranslocation/") { return retina.Updater { build, loose: true } }
     let home = std.sys.Env.var("HOME") ?? ""
     let dir = std.sys.Env.var("RETINA_UPDATE_HOME") ?? "$home/Library/Application Support/app.retina.editor"
     retina.Updater { script: "$res/update.sh", dir, build }
 }
 
 /// Whether a build newer than this one is downloaded.
-pub fn App.update_waiting(a: retina.App) -> bool needs { std.sys.Fs } {
-    if a.updater.script.is_empty() { return false }
+pub fn App.update_waiting(a: retina.App) -> bool needs { std.sys.Fs } { a.waiting_build() > a.updater.build }
+
+/// The number of the build that is downloaded, or 0.
+priv fn App.waiting_build(a: retina.App) -> u64 needs { std.sys.Fs } {
+    if a.updater.script.is_empty() { return 0 }
     let raw: str = std.sys.Fs.read_text("${a.updater.dir}/ready") ?? ""
-    match retina.whole_number(raw.trim()) { .Some(n) => n > a.updater.build, .None => false }
+    retina.whole_number(raw.trim()) ?? 0
 }
 
 /// In its own process group, so it outlives the app it replaces.
@@ -84,10 +98,54 @@ pub fn App.look_update(mut a: retina.App, n: u64, mut c: ui.Cmds<retina.Msg>) ne
     if a.update_ready { return }
     if a.update_waiting() {
         a.update_ready = true
+        a.next_build = a.waiting_build()
+        a.checking = .No
         // Nothing is open yet, so there is nothing to interrupt.
         if !a.started { a.relaunch = true; c.quit() }
         return
     }
     if tell_trouble(mut a, mut c) { return }
     if n < LOOKS { c.after(std.time.millis(2000), .LookUpdate(n + 1)) }
+}
+
+/// How long to wait for a check to answer, and for a download, in looks of half a second.
+const ANSWER_LOOKS: u64 = 240
+const LOAD_LOOKS: u64 = 1900
+
+/// Checks because the person asked, so every outcome is told, even that there is nothing new.
+pub fn App.check_now(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Process } {
+    if a.update_ready || a.updater.script.is_empty() || a.checking is .Looking || a.checking is .Loading { return }
+    let _: Option<()> = try std.sys.Fs.remove("${a.updater.dir}/came")
+    a.checking = .Looking
+    run_updater(a.updater, ["check"])
+    c.after(std.time.millis(500), .LookNow(0))
+}
+
+pub fn App.look_now(mut a: retina.App, n: u64, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs } {
+    // The check at launch may have found it first.
+    if a.update_ready { a.checking = .No; return }
+    let dir = a.updater.dir.clone()
+    let came: str = std.sys.Fs.read_text("$dir/came") ?? ""
+    match came.trim() {
+        "" => {
+            let loading = std.sys.Fs.exists("$dir/downloading") ?? false
+            a.checking = if loading { .Loading } else { .Looking }
+            if n < (if loading { LOAD_LOOKS } else { ANSWER_LOOKS }) { c.after(std.time.millis(500), .LookNow(n + 1)); return }
+            a.checking = .Failed("This is taking too long. Try again later.")
+        }
+        "ready" => {
+            a.look_update(LOOKS, mut c)
+            if !a.update_ready { a.checking = .Current }
+        }
+        "current" => { a.checking = .Current }
+        "unreachable" => { a.checking = .Failed("Couldn't reach the update server. Check your connection.") }
+        "stuck" => { a.checking = .Failed("The newest version couldn't be installed. Download Retina again to get it.") }
+        "trouble" => {
+            // Said here, so it needn't be said again.
+            a.updater.told = true
+            let why: str = std.sys.Fs.read_text("$dir/trouble") ?? ""
+            a.checking = .Failed(if why.trim().is_empty() { "Couldn't check for updates. Try again later." } else { why.trim().clone() })
+        }
+        _ => { a.checking = .Failed("Couldn't check for updates. Try again later.") }
+    }
 }

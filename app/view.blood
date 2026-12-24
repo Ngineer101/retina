@@ -77,6 +77,7 @@ pub fn draw(a: retina.App, mut v: ui.View<retina.Msg>) {
     v.key(.Char { ch: 'd' }, ui.Mods { cmd: true }, .Duplicate)
     v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
     v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .Open(.Export))
+    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Settings(true))
     v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .ZoomFit)
     v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .ZoomIn)
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
@@ -88,22 +89,43 @@ pub fn draw(a: retina.App, mut v: ui.View<retina.Msg>) {
     v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
         if a.editing() { editor(a, mut v) } else {
             home(a, mut v)
+            v.row("corner", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets.all(14.0) }) { mut v => tool(mut v, "settings", "Settings", .Gear, 34.0, false, true, .Settings(true)) }
             if a.job is .Some(_) || a.outcome is .Some(_) { v.col("pill-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(20.0) }) { mut v => retina.ai_pill(a, mut v) } }
         }
-        if a.update_ready { update_pill(a, mut v) }
+        // Settings say the same, with the same button.
+        if a.update_ready && !a.settings { update_pill(a, mut v) }
+        if a.settings { retina.settings_panel(a, mut v) }
         if !a.toast.is_empty() { toast(a, mut v) }
     }
 }
 
-/// Offers the new version without getting in the way; it also goes in when they quit.
+pub const UPDATE_H: f32 = 40.0
+const UPDATE_W: f32 = 262.0
+/// How wide the row of tools at the bottom is.
+const TOOLS_W: f32 = 326.0
+
+/// How far the offer of a new version sits from the bottom of the window.
+pub fn update_lift(a: retina.App, vw: f32) -> f32 {
+    let below: f32 = 14.0
+    if a.editing() && a.crop is .None {
+        if a.history { below = 152.0 }
+        // In a narrow window the tools reach into the corner, so it goes above them.
+        let side: f32 = if a.ai { retina.AI_W + 42.0 } else { 0.0 }
+        if a.masking is .None && (vw - side - TOOLS_W) * 0.5 < UPDATE_W + 24.0 { below += 64.0 }
+    }
+    below
+}
+
+/// Offers the new version from the corner, without getting in the way; it also goes in when they quit.
 priv fn update_pill(a: retina.App, mut v: ui.View<retina.Msg>) {
-    // Between the title and the buttons, where nothing else sits.
-    v.col("update-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+    let below = update_lift(a, v.vw)
+    v.col("update-at", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: below } }) { mut v =>
         let s = card(mut v, 5.0, 14.0)
-        v.row("update", ui.Box { style: s, w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-            v.spacer("in", fixed(4.0), fixed(1.0))
+        v.row("update", ui.Box { style: s, w: fixed(UPDATE_W), h: fixed(UPDATE_H), align: .Center }) { mut v =>
+            v.spacer("in", fixed(8.0), fixed(1.0))
             let t = type_of(mut v, 12.5, false, INK)
             v.text("what", "A new version is ready", t)
+            v.space()
             choice(mut v, "restart", "Restart", true, fixed(74.0), .Restart)
         }
         solid(mut v)
@@ -368,6 +390,7 @@ priv fn top_bar(a: retina.App, mut v: ui.View<retina.Msg>) {
                 tool(mut v, "undo", "Undo", .Undo, 30.0, false, back, .Undo)
                 tool(mut v, "redo", "Redo", .Redo, 30.0, false, forward, .Redo)
                 tool(mut v, "history", "History", .History, 30.0, a.history, true, .ToggleHistory)
+                tool(mut v, "settings", "Settings", .Gear, 30.0, false, true, .Settings(true))
                 v.spacer("gap", fixed(4.0), fixed(1.0))
                 let e = v.style(ui.Style {
                     radius: 9.0, corners: .Squircle, bg: .Some(ink(INK)), hover_bg: .Some(ink(0xffffff)), color: .Some(ink(ON_INK)), font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)

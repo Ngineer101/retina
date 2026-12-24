@@ -336,6 +336,8 @@ pub fn App.mask_message(mut a: retina.App, move m: retina.Msg, mut c: ui.Cmds<re
         .Sweep(dir) => return .Some(.Sweep(move dir))
         .ClearToast(n) => return .Some(.ClearToast(n))
         .LookUpdate(n) => return .Some(.LookUpdate(n))
+        .LookNow(n) => return .Some(.LookNow(n))
+        .CheckNow => return .Some(.CheckNow)
         .CheckUpdate => return .Some(.CheckUpdate)
         .KeepSolid(n) => return .Some(.KeepSolid(n))
         .ZoomFit => return .Some(.ZoomFit)

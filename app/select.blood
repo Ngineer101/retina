@@ -402,7 +402,7 @@ pub fn layer_list(a: retina.App, mut v: ui.View<retina.Msg>) {
             }
             let tall = rows.len().to_f32() * ROW
             // Clear of the tools and the history below.
-            let room = v.vh - 70.0 - (if a.history { 166.0 } else { 30.0 })
+            let room = v.vh - 70.0 - (if a.update_ready { update_lift(a, v.vw) + UPDATE_H + 24.0 } else if a.history { 166.0 } else { 30.0 })
             v.scroll("scroll", ui.Box { w: .Fill, h: .Hug, max_h: std.f32.max(room, ROW * 3.0) }) { mut v =>
                 v.stack("rows", ui.Box { w: .Fill, h: fixed(tall) }) { mut v =>
                     v.col("list", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>

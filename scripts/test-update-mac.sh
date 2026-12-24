@@ -79,6 +79,7 @@ cp dist/Retina.tar.gz dist/Retina.app/Contents/Resources/build "$t/web/"
 export RETINA_RELEASES="file://$t/web"
 "$t/Apps/Retina.app/Contents/Resources/update.sh" check
 [ "$(cat "$t/state/ready" 2>/dev/null)" = 3 ] || fail "getting an update from the releases"
+[ "$(cat "$t/state/came" 2>/dev/null)" = ready ] || fail "saying that an update is ready, for Settings"
 open_app
 for _ in $(seq 20); do
   if [ "$(installed 2>/dev/null)" = 3 ]; then break; fi

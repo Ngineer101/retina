@@ -14,7 +14,7 @@ On your Mac, in a clone of this repository:
 ./scripts/install-mac.sh
 ```
 
-That downloads the latest build and puts Retina in your Applications folder. You only do it once: **Retina updates itself after that**. When you open it, it checks for a newer build and restarts into it. If you're already working on a design, it offers a Restart button instead, and otherwise updates when you quit. Updates use the git access your Mac already has to this repository, so it can stay private.
+That downloads the latest build and puts Retina in your Applications folder. You only do it once: **Retina updates itself after that**. When you open it, it checks for a newer build and restarts into it. If you're already working on a design, it offers a Restart button instead, and otherwise updates when you quit. **Settings** (Cmd-,) shows the version you have and has a button to check for a newer one. Updates use the git access your Mac already has to this repository, so it can stay private.
 
 ## Release it
 
@@ -69,6 +69,7 @@ Add PNG, JPEG, HEIC, WebP, GIF and BMP images. HEIC photos, as iPhones take them
 | Duplicate, paste, export | Cmd-D, Cmd-V, Cmd-E |
 | Undo, redo | Cmd-Z, Shift-Cmd-Z |
 | History, layers | `H`, `L` |
+| Settings | Cmd-, |
 
 ## Crop
 

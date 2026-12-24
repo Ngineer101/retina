@@ -129,6 +129,9 @@ pub enum Msg {
     ClearToast(u64)
     CheckUpdate
     LookUpdate(u64)
+    CheckNow
+    LookNow(u64)
+    Settings(bool)
     Restart
 }
 
@@ -248,9 +251,13 @@ pub struct App {
     pub updater: retina.Updater = retina.Updater {}
     /// A newer build is downloaded and goes in on the next restart.
     pub update_ready: bool = false
+    pub next_build: u64 = 0
+    pub checking: retina.Checking = .No
+    /// Settings are open, over everything else.
+    pub settings: bool = false
     /// Open again after quitting to update.
     pub relaunch: bool = false
-    /// A design has been opened since launch, so restarting unasked would interrupt.
+    /// A design or Settings has been opened since launch, so restarting unasked would interrupt.
     pub started: bool = false
     pub toast_id: u64 = 0
     pub prompt: str = ""
@@ -853,6 +860,19 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         let stays = match m { .OpenBlend(_) | .TryBlend(_) | .SetBlend(_) | .Key { .. } | .Escape | .Wheel { .. } | .ZoomFit | .ZoomIn | .ZoomOut => true, _ => quiet }
         if !stays { a.panel = .None; a.trying = .None }
     }
+    if a.settings {
+        let .Some(rest) = a.settings_message(move m, mut c) else { return move c }
+        m = move rest
+    } else if m is .Settings(true) {
+        // Whatever was going on stays as it is underneath, apart from words being typed.
+        finish_text(mut a, mut c)
+        a.panel = .None
+        a.trying = .None
+        a.settings = true
+        a.started = true
+        if a.editing() { c.focus(stage_id()) }
+        return move c
+    }
     if a.crop is .Some(_) {
         let .Some(rest) = a.crop_message(move m, mut c) else { return move c }
         m = move rest
@@ -1198,6 +1218,9 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         .GetKey => { try { ui.desktop.open_url("https://aistudio.google.com/apikey")? } catch { _ => { a.key_note = "Couldn't open your browser. Go to aistudio.google.com/apikey." } } }
         .CheckUpdate => a.check_update(mut c)
         .LookUpdate(n) => a.look_update(n, mut c)
+        .CheckNow => a.check_now(mut c)
+        .LookNow(n) => a.look_now(n, mut c)
+        .Settings(_) => {}
         .Restart => {
             if a.job is .Some(_) { a.say("The AI is still working. Retina will update when you quit.", mut c) } else {
                 finish_text(mut a, mut c)
