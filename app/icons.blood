@@ -2,7 +2,7 @@
 namespace retina
 
 @derive(Copy, Eq)
-pub enum Icon { Cube, Crop, Mask, Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight, Close, Check, Folder, Open, Shut, Gear }
+pub enum Icon { Cube, Crop, Mask, Eraser, Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight, Close, Check, Folder, Open, Shut, Gear }
 
 /// Turns by itself for as long as it is shown.
 pub fn spinner(mut v: ui.View<retina.Msg>, key: str, size: f32, ink: ui.Color) {
@@ -22,6 +22,11 @@ pub fn icon(mut v: ui.View<retina.Msg>, key: str, which: retina.Icon, size: f32,
             .Mask => {
                 poly(mut c, k, [3.0, 4.0, 17.0, 4.0, 17.0, 16.0, 3.0, 16.0, 3.0, 4.0], st)
                 c.arc(at(k, 10.0, 10.0), 3.4 * k, 0.0, 6.2831, st)
+            }
+            .Eraser => {
+                poly(mut c, k, [8.0, 16.5, 3.2, 11.7, 11.7, 3.2, 17.0, 8.5, 9.0, 16.5, 8.0, 16.5], st)
+                poly(mut c, k, [7.2, 7.7, 12.6, 13.1], st)
+                poly(mut c, k, [9.0, 16.5, 17.0, 16.5], st)
             }
             .Image => {
                 poly(mut c, k, [3.0, 4.0, 17.0, 4.0, 17.0, 16.0, 3.0, 16.0, 3.0, 4.0], st)

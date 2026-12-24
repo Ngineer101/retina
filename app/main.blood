@@ -270,6 +270,7 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
             p.pictures = a.assets.pictures.len()
             w.invalidate()
         }
+        if a.cleaning is .Some(k) && k.work != .None { return true }
         if moving { return tracing }
         // Pictures for the history wait until the object is worth showing.
         if tracing && a.tracer.passes < 4 { return true }
@@ -328,6 +329,8 @@ priv fn make_thumb(mut a: retina.App, mut sh: ui.Window, dir: str, version: str)
             }
             img = .Some(small)
         } catch { _ => {} }
+        // Every version of a photo being cleaned up would add another picture.
+        if a.editing() { a.assets.prune(a.doc) }
     }
     if img is .Some(m) {
         t.w = m.w.to_f32()

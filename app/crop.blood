@@ -37,6 +37,7 @@ pub fn App.shown(a: retina.App) -> retina.Doc {
     if a.crop is .Some(k) { return k.doc.clone() }
     let d = a.doc.clone()
     a.with_mask(mut d)
+    a.with_clean(mut d)
     if a.trying is .Some(b) { d.set_blend(a.chosen(), a.sel == 0, b) }
     d
 }

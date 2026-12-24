@@ -8,7 +8,7 @@ pub fn App.settings_message(mut a: retina.App, move m: retina.Msg, mut c: ui.Cmd
     match m {
         .Escape | .Settings(_) => { a.settings = false; return .None }
         // A drag or a key held down as they opened still has to end.
-        .Release | .KeyUp { .. } | .KeepSolid(_) | .StartAi(_) | .PollAi(_) | .LandAi(_) | .Sweep(_) | .ClearToast(_)
+        .Release | .KeyUp { .. } | .KeepSolid(_) | .StartAi(_) | .PollAi(_) | .LandAi(_) | .CleanWork(_) | .Sweep(_) | .ClearToast(_)
         | .CheckUpdate | .LookUpdate(_) | .CheckNow | .LookNow(_) | .Restart => return .Some(move m)
         _ => {}
     }

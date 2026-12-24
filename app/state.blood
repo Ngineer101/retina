@@ -69,6 +69,8 @@ pub enum Msg {
     MaskMode { fade: bool, reveal: bool }
     FadeSide(u64)
     FadeFlip, FadeClear
+    Clean, CleanDone, CleanRestore
+    CleanWork(u64)
     Shape(retina.Form)
     Made(retina.Stuff)
     SolidText(str)
@@ -231,6 +233,12 @@ pub struct App {
     pub masking: Option<retina.Masking> = .None
     pub painting: retina.Painting = retina.Painting {}
     pub stroke: retina.Stroke = retina.Stroke.none()
+    /// The clean-up tool, while it is open; how wide its brush is on the screen, the removal being
+    /// worked out, and which one that is.
+    pub cleaning: Option<retina.Cleaning> = .None
+    pub wipe: f32 = 44.0
+    pub cleaner: retina.Cleaner = retina.Cleaner.none()
+    pub clean_id: u64 = 0
     /// The part of the page painted on since it was last drawn, by its left, top, right and bottom.
     pub wet: Option<(f32, f32, f32, f32)> = .None
     pub space: bool = false
@@ -391,8 +399,8 @@ pub fn load_assets(mut assets: retina.Assets, dir: str, doc: retina.Doc) -> bool
             continue
         }
         try {
-            let img = retina.load_picture(retina.get_object(dir, l.blob)?)?
-            assets.pictures.push(retina.Picture.new(l.blob, move img))
+            let pic = assets.read_picture(dir, l.blob)?
+            assets.pictures.push(move pic)
         } catch { _ => { all = false } }
     }
     all
@@ -416,6 +424,8 @@ priv fn show_head(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys
             a.caret = .None
             a.reframing = false
             a.sync_mask()
+            a.sync_clean()
+            a.assets.prune(a.doc)
         }
         .None => a.say("This version is damaged and can't be shown.", mut c)
     }
@@ -853,7 +863,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         _ => false
     }
     // Typing 3D words saves one version when it pauses or something else is done, not one per letter.
-    let quiet = match m { .SolidText(_) | .GroupName(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) | .MaskOut => true, _ => false }
+    let quiet = match m { .SolidText(_) | .GroupName(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) | .MaskOut | .CleanWork(_) => true, _ => false }
     if a.retyped && !quiet { a.commit(a.retyped_what.clone(), mut c) }
     // Doing anything else puts the list of blend modes away.
     if a.panel is .Blend {
@@ -879,6 +889,10 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
     }
     if a.masking is .Some(_) {
         let .Some(rest) = a.mask_message(move m, mut c) else { return move c }
+        m = move rest
+    }
+    if a.cleaning is .Some(_) {
+        let .Some(rest) = a.clean_message(move m, mut c) else { return move c }
         m = move rest
     }
     match move m {
@@ -961,6 +975,9 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         }
         .Crop => { a.start_crop(); c.focus(stage_id()) }
         .Mask => { finish_text(mut a, mut c); a.start_mask(mut c); c.focus(stage_id()) }
+        .Clean => { finish_text(mut a, mut c); a.start_clean(mut c); c.focus(stage_id()) }
+        // Only sent by the clean-up tool, which answers them itself.
+        .CleanDone | .CleanRestore | .CleanWork(_) => {}
         // Only sent by the mask tool, which answers them itself.
         .MaskDone | .MaskInvert | .MaskClear | .MaskOut | .MaskMode { .. } | .FadeSide(_) | .FadeFlip | .FadeClear => {}
         // Only sent by the crop tool, which answers them itself.
@@ -1311,7 +1328,7 @@ priv fn stage_key(mut a: retina.App, key: ui.KeyIn, mods: ui.Mods, repeat: bool,
             if mods.cmd || mods.ctrl || repeat { return }
             match ch {
                 't' => c.send(.AddText), 'd' => c.send(.AddSolid), 'r' => c.send(.AddRect), 'o' => c.send(.AddEllipse)
-                'c' => c.send(.Crop), 'm' => c.send(.Mask)
+                'c' => c.send(.Crop), 'm' => c.send(.Mask), 'e' => c.send(.Clean)
                 'i' => c.send(.AddImage), 'h' => c.send(.ToggleHistory), 'l' => c.send(.ToggleLayers), 'a' => c.send(.ToggleAi)
                 _ => {}
             }

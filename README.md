@@ -55,6 +55,7 @@ Add PNG, JPEG, HEIC, WebP, GIF and BMP images. HEIC photos, as iPhones take them
 | Rotate a 3D object | Double-click it, then drag |
 | Edit text | Double-click it, or press Return |
 | Crop or straighten a photo | Select it, then `C` |
+| Remove something from a photo | Select it, then `E` |
 | Hide part of a layer, or fade it out | Select it, then `M` |
 | Move a photo inside its frame | Double-click the photo, then drag |
 | Keep proportions, or free them | Hold Shift while resizing |
@@ -80,6 +81,14 @@ Select a photo and press `C`, or click the crop button beside its name. Drag the
 To level a horizon, drag **Straighten**, or drag anywhere outside the box to turn the photo. The box shrinks just enough that no empty corners show.
 
 Nothing is cut away. Crop again to bring back what was outside.
+
+## Clean up
+
+Select a photo and press `E`, or click the eraser beside its name. Brush over what you want to remove, or draw a line around it. Let go, and Retina fills the place with what surrounds it. This happens on your computer; nothing is sent anywhere.
+
+It works best on things that stand apart from their background: people in the distance, litter, wires, signs, spots. Take in the shadow too. Where a lot of detail is hidden behind the object, the filling is a guess; going over what looks wrong a second time often helps.
+
+The original is kept. Undo takes back one removal at a time, and **Restore original** takes back all of them, even after you close the design. Escape stops a removal that is still being worked out. `[` and `]` change the brush size.
 
 ## Masks
 

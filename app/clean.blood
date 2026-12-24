@@ -1,0 +1,413 @@
+/// The clean-up tool: brush over something in a photo, or draw a line around it, and it is gone. The
+/// original is kept, each removal is saved as it is made, and undo takes them back one at a time.
+namespace retina
+
+/// The stencil that marks what goes, and the plain color shown where it is marked.
+const MARKED: str = "marked"
+const TINT: str = "tint"
+const TINT_RGB: u32 = 0xff2d78
+
+@derive(Copy, Eq)
+pub enum Work {
+    None
+    /// Asked for; the marks and the spinner are shown before anything takes time.
+    Asked
+    Going
+}
+
+@derive(Copy)
+pub struct Cleaning {
+    pub layer: u64
+    /// Where the pointer is over the canvas.
+    pub over: Option<(f32, f32)> = .None
+    /// The size is being changed, so the brush shows in the middle of the window.
+    pub sizing: bool = false
+    /// Where the stroke began, from the layer's middle, how long it has become, and the page
+    /// rectangle it covers.
+    pub from: (f32, f32)
+    pub long: f32 = 0.0
+    pub box: (f32, f32, f32, f32)
+    pub work: retina.Work = .None
+    /// Close once the work in hand is finished.
+    pub closing: bool = false
+}
+
+/// How long to work on a removal before letting the window catch up, in nanoseconds.
+const CLEAN_SLICE: u64 = 14000000
+
+/// Where the photo being cleaned up is in the design.
+priv fn cleaned(a: retina.App) -> Option<u64> { match a.cleaning { .Some(k) => a.doc.index_of(k.layer), .None => .None } }
+
+priv fn is_photo(l: retina.Layer) -> bool { l.kind is .Image && l.solid is .None }
+
+/// The design with what is marked tinted.
+pub fn App.with_clean(a: retina.App, mut d: retina.Doc) {
+    let .Some(k) = a.cleaning else { return }
+    let .Some(i) = d.index_of(k.layer) else { return }
+    if a.assets.stencil(MARKED) is .None { return }
+    let l = d.layers[i].clone()
+    l.blob = TINT
+    l.mask = MARKED
+    l.mask_at = retina.Area {}
+    l.fading = .None
+    l.shadow = 0.0
+    l.blend = .Normal
+    l.adjust = retina.Adjust {}
+    l.curves = retina.Curves {}
+    l.opacity = 0.5
+    d.layers.push(move l)
+    d.reorder(d.layers.len() - 1, i + 1)
+}
+
+pub fn App.start_clean(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) {
+    // With one photo there is nothing to ask.
+    if a.chosen().is_empty() {
+        let (n, id) = (0u64, 0u64)
+        for i in 0..a.doc.layers.len() { if is_photo(a.doc.layers[i]) && !a.doc.is_hidden(i) { n += 1; id = a.doc.layers[i].id } }
+        if n == 1 { a.choose(id) }
+    }
+    let i = a.current() ?? a.doc.layers.len()
+    if i >= a.doc.layers.len() || !is_photo(a.doc.layers[i]) { a.say("Select a photo to clean it up.", mut c); return }
+    if a.doc.is_hidden(i) { a.say("This photo is hidden. Show it to clean it up.", mut c); return }
+    if a.assets.picture(a.doc.layers[i].blob) is .None { return }
+    a.cleaning = .Some(retina.Cleaning { layer: a.doc.layers[i].id, from: (0.0, 0.0), box: (0.0, 0.0, 0.0, 0.0) })
+    a.grab = .None
+    a.reframing = false
+    a.panel = .None
+    a.hover = 0
+}
+
+/// Forgets what is marked and any work on it.
+priv fn unmark(mut a: retina.App) {
+    if a.grab is .Brush { .. } { a.grab = .None }
+    a.cleaner = retina.Cleaner.none()
+    a.stroke = retina.Stroke.none()
+    a.assets.stencils.retain { s => s.hash != MARKED }
+    a.assets.pictures.retain { p => p.hash != TINT }
+    a.art += 1
+    let .Some(k) = a.cleaning else { return }
+    k.work = .None
+    a.cleaning = .Some(k)
+}
+
+/// After the design has changed under it: drops what was going on, and closes when the photo is gone.
+pub fn App.sync_clean(mut a: retina.App) {
+    if a.cleaning is .None { return }
+    unmark(mut a)
+    let .Some(i) = cleaned(a) else { a.cleaning = .None; return }
+    if a.doc.is_hidden(i) || !is_photo(a.doc.layers[i]) { a.cleaning = .None }
+}
+
+/// Closes the tool, finishing what has been asked for first.
+pub fn App.end_clean(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if a.cleaning is .None { return }
+    if a.grab is .Brush { .. } { end_mark(mut a, mut c) }
+    finish_work(mut a, mut c)
+    unmark(mut a)
+    a.cleaning = .None
+}
+
+priv fn finish_work(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while a.cleaning is .Some(k) && k.work != .None { work_on(mut a, 1000000000, mut c) }
+}
+
+/// Marks from one point to another, both from the layer's middle. The line is kept on what shows of
+/// the photo, so going around something at its side follows the side.
+priv fn mark(mut a: retina.App, i: u64, ax: f32, ay: f32, bx: f32, by: f32) {
+    let .Some(n) = a.assets.stencil(MARKED) else { return }
+    let .Some(k) = a.cleaning else { return }
+    let l = a.doc.layers[i].clone()
+    l.mask_at = retina.Area {}
+    let r = a.wipe * 0.5 / a.cam.scale
+    let o = retina.onto(l, a.assets, a.assets.stencils[n].w, a.assets.stencils[n].h)
+    a.stroke.paint(mut a.assets.stencils[n], o, retina.Brush { radius: r, soft: 0.0, strength: 1.0, reveal: true }, ax, ay, bx, by)
+    let e = r + 2.0 + 2.0 / a.cam.scale
+    let (px, py) = to_page(l, ax, ay)
+    let (qx, qy) = to_page(l, bx, by)
+    let (x0, y0, x1, y1) = k.box
+    k.box = (std.f32.min(x0, std.f32.min(px, qx) - e), std.f32.min(y0, std.f32.min(py, qy) - e), std.f32.max(x1, std.f32.max(px, qx) + e), std.f32.max(y1, std.f32.max(py, qy) + e))
+    a.cleaning = .Some(k)
+    a.wet = .Some(k.box)
+}
+
+/// A point from the layer's middle, on the page.
+priv fn to_page(l: retina.Layer, x: f32, y: f32) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(l.rot)
+    (l.x + l.w * 0.5 + x * c - y * s, l.y + l.h * 0.5 + x * s + y * c)
+}
+
+/// A point of the page from the layer's middle, brought onto the layer.
+priv fn on_layer(l: retina.Layer, px: f32, py: f32) -> (f32, f32) {
+    let (x, y) = l.to_local(px, py)
+    (std.f32.clamp(x, l.w * -0.5, l.w * 0.5), std.f32.clamp(y, l.h * -0.5, l.h * 0.5))
+}
+
+/// The hand has let go: closes a line drawn around something, and asks for what is marked to go.
+priv fn end_mark(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) {
+    let grab = a.grab
+    a.grab = .None
+    let .Some(k) = a.cleaning else { return }
+    let .Some(i) = cleaned(a) else { return }
+    if !(grab is .Brush { .. }) { return }
+    if grab is .Brush { x, y } {
+        // Ends that nearly meet were meant to.
+        let (lx, ly) = on_layer(a.doc.layers[i], x, y)
+        let (dx, dy) = (lx - k.from.0, ly - k.from.1)
+        let gap = std.f32.sqrt(dx * dx + dy * dy)
+        if gap < std.f32.max(a.wipe * 1.5 / a.cam.scale, k.long * 0.15) && k.long > a.wipe * 3.0 / a.cam.scale { mark(mut a, i, lx, ly, k.from.0, k.from.1) }
+    }
+    if a.assets.stencil(MARKED) is .Some(n) { a.assets.stencils[n].fill_in() }
+    a.stroke = retina.Stroke.none()
+    a.art += 1
+    let .Some(now) = a.cleaning else { return }
+    now.work = .Asked
+    a.cleaning = .Some(now)
+    a.clean_id += 1
+    c.after(std.time.millis(1), .CleanWork(a.clean_id))
+}
+
+/// Works on the removal for about `slice` nanoseconds, and puts it in place once it is worked out.
+priv fn work_on(mut a: retina.App, slice: u64, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(k) = a.cleaning else { return }
+    let .Some(i) = cleaned(a) else { a.sync_clean(); return }
+    let .Some(p) = a.assets.picture(a.doc.layers[i].blob) else { unmark(mut a); return }
+    if k.work is .Asked {
+        let .Some(n) = a.assets.stencil(MARKED) else { unmark(mut a); return }
+        // What is marked by hand rarely reaches all of a soft edge.
+        let coarse = a.assets.pictures[p].levels[0].w.to_u64() / std.num.max(a.assets.stencils[n].w, 1)
+        let .Some(made) = retina.Cleaner.begin(a.assets.pictures[p], a.assets.stencils[n], 2 + coarse) else {
+            let any = a.assets.stencils[n].reach() is .Some(_)
+            unmark(mut a)
+            if any { a.say("There's too little of the photo left to fill this from. Mark a smaller part.", mut c) }
+            return
+        }
+        a.cleaner = move made
+        k.work = .Going
+        a.cleaning = .Some(k)
+        return
+    }
+    // The AI, say, may have put another picture there in the meantime.
+    if a.cleaner.blob != a.doc.layers[i].blob {
+        unmark(mut a)
+        a.say("The photo changed while it was being cleaned up. Mark it again.", mut c)
+        return
+    }
+    let began = std.sys.Clock.now()
+    while a.cleaner.step() { if std.sys.Clock.now() - began >= slice { return } }
+    let (x, y, patch) = a.cleaner.patch()
+    let dir = a.repo.dir.clone()
+    try {
+        let pic = retina.touch_up(dir, a.assets.pictures[p], x, y, patch)?
+        a.doc.layers[i].blob = pic.hash.clone()
+        a.assets.pictures.push(move pic)
+    } catch {
+        _ => {
+            unmark(mut a)
+            a.say("Couldn't save this change. Check that the disk isn't full.", mut c)
+            return
+        }
+    }
+    unmark(mut a)
+    a.assets.prune(a.doc)
+    a.commit("Cleaned up ${a.doc.layers[i].name}", mut c)
+    refresh_palette(mut a)
+}
+
+priv fn resize_wipe(mut a: retina.App, bigger: bool) {
+    let k: f32 = if bigger { 1.2 } else { 1.0 / 1.2 }
+    a.wipe = std.f32.clamp(std.f32.round(a.wipe * k), LEAST_BRUSH, MOST_BRUSH)
+}
+
+/// Answers a message while the tool is open. Gives back what it has nothing to do with, and closes
+/// first when that is about something else.
+pub fn App.clean_message(mut a: retina.App, move m: retina.Msg, mut c: ui.Cmds<retina.Msg>) -> Option<retina.Msg> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(k) = a.cleaning else { return .Some(move m) }
+    let .Some(i) = cleaned(a) else { a.sync_clean(); return .Some(move m) }
+    let busy = k.work != .None
+    match move m {
+        .Press { x, y, clicks: _, shift: _ } => {
+            a.panel = .None
+            if a.space { a.grab = .Pan { x, y }; return .None }
+            // One at a time: the next can only copy from what this one leaves.
+            if busy { return .None }
+            let l = a.doc.layers[i].clone()
+            let (px, py) = ((x - a.cam.ox) / a.cam.scale, (y - a.cam.oy) / a.cam.scale)
+            if !l.contains(px, py, a.wipe * 0.5 / a.cam.scale) { return .None }
+            let .Some(p) = a.assets.picture(l.blob) else { return .None }
+            let (iw, ih) = (a.assets.pictures[p].levels[0].w.to_f32(), a.assets.pictures[p].levels[0].h.to_f32())
+            unmark(mut a)
+            let s = retina.Stencil.blank(iw, ih)
+            s.hash = MARKED
+            a.stroke = retina.Stroke.begin(s)
+            a.assets.stencils.push(move s)
+            a.assets.pictures.push(tint(iw, ih))
+            let at = on_layer(l, px, py)
+            k.from = at
+            k.long = 0.0
+            k.box = (px, py, px, py)
+            k.over = .Some((x, y))
+            a.cleaning = .Some(k)
+            a.grab = .Brush { x: px, y: py }
+            mark(mut a, i, at.0, at.1, at.0, at.1)
+        }
+        .Hover { x, y, shift } => {
+            k.over = .Some((x, y))
+            a.cleaning = .Some(k)
+            if a.grab is .Pan { .. } { return .Some(.Hover { x, y, shift }) }
+            if a.grab is .Brush { x: fx, y: fy } {
+                let (px, py) = ((x - a.cam.ox) / a.cam.scale, (y - a.cam.oy) / a.cam.scale)
+                let from = on_layer(a.doc.layers[i], fx, fy)
+                let to = on_layer(a.doc.layers[i], px, py)
+                k.long += std.f32.sqrt((to.0 - from.0) * (to.0 - from.0) + (to.1 - from.1) * (to.1 - from.1))
+                a.cleaning = .Some(k)
+                mark(mut a, i, from.0, from.1, to.0, to.1)
+                a.grab = .Brush { x: px, y: py }
+            }
+        }
+        .Release => { if a.grab is .Brush { .. } { end_mark(mut a, mut c) } else { a.grab = .None } }
+        .CleanWork(n) => {
+            if n != a.clean_id || !busy { return .None }
+            work_on(mut a, CLEAN_SLICE, mut c)
+            let .Some(now) = a.cleaning else { return .None }
+            if now.work != .None { c.after(std.time.millis(1), .CleanWork(n)) }
+            else if now.closing { a.end_clean(mut c) }
+        }
+        .MaskOut => { k.over = .None; a.cleaning = .Some(k) }
+        .Key { key, mods, repeat } => {
+            match key {
+                .Space => { a.space = true }
+                .Enter => { if !repeat { return a.clean_message(.CleanDone, mut c) } }
+                .Escape => return a.clean_message(.Escape, mut c)
+                .Char { ch } => {
+                    match ch {
+                        '[' | '{' => resize_wipe(mut a, false)
+                        ']' | '}' => resize_wipe(mut a, true)
+                        'e' => { if !repeat && !mods.shift { return a.clean_message(.CleanDone, mut c) } }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Scrub { knob, value, done } => {
+            if knob is .BrushSize { a.wipe = std.f32.round(value) }
+            k.sizing = !done
+            a.cleaning = .Some(k)
+            if done { c.focus(stage_id()) }
+        }
+        .CleanRestore => {
+            unmark(mut a)
+            let l = a.doc.layers[i].clone()
+            if a.assets.picture(l.blob) is .Some(p) && !a.assets.pictures[p].base.is_empty() {
+                a.doc.layers[i].blob = a.assets.pictures[p].base.clone()
+                if !load_assets(mut a.assets, a.repo.dir, a.doc) {
+                    a.doc.layers[i].blob = l.blob.clone()
+                    a.say("The original photo couldn't be read.", mut c)
+                    return .None
+                }
+                a.assets.prune(a.doc)
+                a.commit("Restored the original of ${l.name}", mut c)
+                refresh_palette(mut a)
+            }
+            c.focus(stage_id())
+        }
+        .CleanDone | .Clean => {
+            // What was asked for still comes, and then the tool closes.
+            if a.grab is .Brush { .. } { end_mark(mut a, mut c) }
+            if a.cleaning is .Some(now) && now.work != .None { now.closing = true; a.cleaning = .Some(now) } else { a.end_clean(mut c) }
+            c.focus(stage_id())
+        }
+        .Escape => {
+            if !(a.panel is .None) { a.panel = .None }
+            // Out of what is being done first, then out of the tool.
+            else if busy || a.grab is .Brush { .. } { k.closing = false; a.cleaning = .Some(k); unmark(mut a) }
+            else { a.end_clean(mut c) }
+            c.focus(stage_id())
+        }
+        .Undo => {
+            // What isn't finished is what gets undone.
+            if busy || a.grab is .Brush { .. } { k.closing = false; a.cleaning = .Some(k); unmark(mut a); return .None }
+            return .Some(.Undo)
+        }
+        .Redo => { if busy || a.grab is .Brush { .. } { return .None }; return .Some(.Redo) }
+        // These have nothing to do with what is being edited, so the tool stays.
+        .Wheel { x, y, dx, dy, zoom } => return .Some(.Wheel { x, y, dx, dy, zoom })
+        .KeyUp { key } => return .Some(.KeyUp { key })
+        .StartAi(n) => return .Some(.StartAi(n))
+        .PollAi(n) => return .Some(.PollAi(n))
+        .LandAi(n) => return .Some(.LandAi(n))
+        .Sweep(dir) => return .Some(.Sweep(move dir))
+        .ClearToast(n) => return .Some(.ClearToast(n))
+        .LookUpdate(n) => return .Some(.LookUpdate(n))
+        .LookNow(n) => return .Some(.LookNow(n))
+        .CheckNow => return .Some(.CheckNow)
+        .CheckUpdate => return .Some(.CheckUpdate)
+        .KeepSolid(n) => return .Some(.KeepSolid(n))
+        .ZoomFit => return .Some(.ZoomFit)
+        .ZoomIn => return .Some(.ZoomIn)
+        .ZoomOut => return .Some(.ZoomOut)
+        .Rename(t) => return .Some(.Rename(move t))
+        .Open(p) => return .Some(.Open(p))
+        .ToggleHistory => return .Some(.ToggleHistory)
+        .ScrollFilm(d) => return .Some(.ScrollFilm(d))
+        .ShowQuiet => return .Some(.ShowQuiet)
+        .NameVersion(t) => return .Some(.NameVersion(move t))
+        // These want the design as it will be.
+        .Save => { finish_work(mut a, mut c); return .Some(.Save) }
+        .Export(how) => { finish_work(mut a, mut c); return .Some(.Export(how)) }
+        .Visit { fork, version } => { finish_work(mut a, mut c); return .Some(.Visit { fork, version: move version }) }
+        other => { a.end_clean(mut c); return .Some(move other) }
+    }
+    .None
+}
+
+/// One plain color in the shape of a photo `w` by `h`.
+priv fn tint(w: f32, h: f32) -> retina.Picture {
+    let k = std.f32.min(512.0 / std.f32.max(w, h), 1.0)
+    let (tw, th) = (std.f32.max(std.f32.round(w * k), 1.0).to_u64(), std.f32.max(std.f32.round(h * k), 1.0).to_u64())
+    let px = Vec.filled<u8>(tw * th * 4, 255)
+    for i in 0..tw * th { for n in 0..3u64 { px[i * 4 + n] = ((TINT_RGB >> (16 - n.to_u32() * 8)) & 255).to_u8() } }
+    retina.Picture.new(TINT, image.Image { w: tw.to_u32(), h: th.to_u32(), pixels: px })
+}
+
+/// The brush under the pointer.
+pub fn clean_marks(a: retina.App, k: retina.Cleaning, mut c: ui.canvas.Ctx) {
+    let .Some(i) = a.doc.index_of(k.layer) else { return }
+    if a.grab is .None && k.work is .None { outline(a.doc.layers[i], a.cam, mut c, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(BLUE, 0.5) }) }
+    if k.work != .None {
+        // Turning in the middle of what is going away.
+        let (x0, y0, x1, y1) = k.box
+        let at = ui.canvas.Pt.new((x0 + x1) * 0.5 * a.cam.scale + a.cam.ox, (y0 + y1) * 0.5 * a.cam.scale + a.cam.oy)
+        c.arc(at, 10.0, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 20.0, ink: ui.Color.from_rgb(PANEL, 0.9) })
+        c.arc(at, 9.0, 0.0, 4.4, ui.canvas.StrokeStyle { width: 2.2, ink: ink(0xffffff), caps: 1, drift: .Spin { rad_per_s: 5.5 } })
+        return
+    }
+    let at: Option<(f32, f32)> = if k.sizing { .Some((a.vw * 0.5, a.vh * 0.5)) } else if a.space { .None } else { k.over }
+    if at is .Some(p) { ring(mut c, p.0, p.1, a.wipe * 0.5, 1.0) }
+}
+
+pub fn clean_panel(a: retina.App, k: retina.Cleaning, mut v: ui.View<retina.Msg>) {
+    let .Some(i) = a.doc.index_of(k.layer) else { return }
+    let l = a.doc.layers[i]
+    let touched = match a.assets.picture(l.blob) { .Some(p) => !a.assets.pictures[p].base.is_empty(), .None => false }
+    v.col("clean-at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 70.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+        let s = card(mut v, 12.0, 18.0)
+        v.col("clean", ui.Box { style: s, w: fixed(PANEL_W + 26.0), h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: fixed(22.0), align: .Center, gap: 10.0 }) { mut v =>
+                let t = type_of(mut v, 13.0, true, INK)
+                v.text("name", "Clean up", t)
+                v.space()
+                let q = type_of(mut v, 12.0, false, SOFT)
+                v.text("layer", retina.short_name(l.name), q)
+            }
+            let q = type_of(mut v, 12.0, false, SOFT)
+            v.text_box("how", if k.work is .None { "Brush over what you want to remove, or draw a line around it." } else { "Removing it…" }, .Fill, fixed(34.0), q)
+            let b = retina.Layer { id: 0, kind: .Rect, name: "", w: a.wipe }
+            scrub(mut v, b, .BrushSize, LEAST_BRUSH, MOST_BRUSH)
+            if touched { choice(mut v, "restore", "Restore original", false, .Fill, .CleanRestore) }
+            v.spacer("gap", fixed(1.0), fixed(4.0))
+            choice(mut v, "done", "Done", true, .Fill, .CleanDone)
+        }
+        solid(mut v)
+    }
+}

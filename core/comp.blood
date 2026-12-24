@@ -8,6 +8,8 @@ pub struct Picture {
     pub hash: str
     pub levels: Vec<image.Image>
     pub opaque: bool
+    /// The original, when this is one with things removed from it.
+    pub base: str = ""
 }
 
 pub struct Assets {

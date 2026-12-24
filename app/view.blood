@@ -111,7 +111,7 @@ pub fn update_lift(a: retina.App, vw: f32) -> f32 {
         if a.history { below = 152.0 }
         // In a narrow window the tools reach into the corner, so it goes above them.
         let side: f32 = if a.ai { retina.AI_W + 42.0 } else { 0.0 }
-        if a.masking is .None && (vw - side - TOOLS_W) * 0.5 < UPDATE_W + 24.0 { below += 64.0 }
+        if a.masking is .None && a.cleaning is .None && (vw - side - TOOLS_W) * 0.5 < UPDATE_W + 24.0 { below += 64.0 }
     }
     below
 }
@@ -260,7 +260,7 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
             .Down { button, clicks } => if button is .Left { .Send(.Press { x: e.x, y: e.y, clicks, shift: e.mods.shift }) } else { .Pass }
             .Move => .Send(.Hover { x: e.x, y: e.y, shift: e.mods.shift })
             .Up { .. } | .Cancel => .Send(.Release)
-            .Leave => if a.masking is .Some(_) { .Send(.MaskOut) } else { .Pass }
+            .Leave => if a.masking is .Some(_) || a.cleaning is .Some(_) { .Send(.MaskOut) } else { .Pass }
             .Wheel { dx, dy, .. } => .Send(.Wheel { x: e.x, y: e.y, dx, dy, zoom: e.mods.cmd || e.mods.ctrl })
             .Key { key, repeat } => {
                 // Plain characters come again as text; claiming them here would swallow typing.
@@ -291,6 +291,12 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
         top_bar(a, mut v)
         return
     }
+    if a.cleaning is .Some(k) {
+        retina.clean_panel(a, k, mut v)
+        if a.history { film(a, mut v) }
+        top_bar(a, mut v)
+        return
+    }
     if a.layers { layer_list(a, mut v) }
     if a.ai { retina.ai_panel(a, mut v) } else { inspector(a, mut v) }
     if a.history { film(a, mut v) }
@@ -303,6 +309,7 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
 priv fn marks(a: retina.App, mut c: ui.canvas.Ctx) {
     if a.crop is .Some(k) { retina.crop_marks(a, k, mut c); return }
     if a.masking is .Some(k) { retina.mask_marks(a, k, mut c); return }
+    if a.cleaning is .Some(k) { retina.clean_marks(a, k, mut c); return }
     let blue = ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) }
     if a.grab is .None && a.hover_box() is .Some(h) { outline(h, a.cam, mut c, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(BLUE, 0.5) }) }
     many_marks(a, mut c)
@@ -516,7 +523,10 @@ priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
                     v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                         let n = type_of(mut v, 13.0, true, INK)
                         v.text_box("name", l.name, .Fill, fixed(18.0), n)
-                        if l.kind is .Image && l.solid is .None { tool(mut v, "crop", "Crop", .Crop, 26.0, false, true, .Crop) }
+                        if l.kind is .Image && l.solid is .None {
+                            tool(mut v, "crop", "Crop", .Crop, 26.0, false, true, .Crop)
+                            tool(mut v, "clean", "Clean up", .Eraser, 26.0, false, true, .Clean)
+                        }
                         tool(mut v, "mask", "Mask", .Mask, 26.0, !l.mask.is_empty() || l.fading is .Some(_), true, .Mask)
                         tool(mut v, "copy", "Duplicate", .Copy, 26.0, false, true, .Duplicate)
                         tool(mut v, "trash", "Delete", .Trash, 26.0, false, true, .Delete)

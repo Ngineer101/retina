@@ -1,0 +1,112 @@
+namespace retina
+
+/// Something with a grain to it: stripes under a slope of light.
+priv fn cloth(w: u64, h: u64) -> image.Image {
+    let px: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        let v = 90 + (if x % 8 < 4 { 40 } else { 0 }) + y * 60 / h
+        for c in [v.to_u8(), (v + 10).to_u8(), 60, 255] { px.push(c) }
+    } }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+}
+
+priv fn blot(mut img: image.Image, x0: u64, y0: u64, x1: u64, y1: u64) {
+    for y in y0..y1 { for x in x0..x1 { let i = (y * img.w.to_u64() + x) * 4; img.pixels[i] = 250; img.pixels[i + 1] = 0; img.pixels[i + 2] = 250 } }
+}
+
+priv fn marked(w: u64, h: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> retina.Stencil {
+    let s = retina.Stencil { hash: "", w, h, px: Vec.filled<u8>(w * h, 0) }
+    for y in y0..y1 { for x in x0..x1 { s.px[y * w + x] = 255 } }
+    s
+}
+
+test "what is removed is filled with what was around it" {
+    provide { std.tasks.PoolTasks } {
+        let want = cloth(120, 90)
+        let img = want.clone()
+        blot(mut img, 50, 40, 66, 54)
+        let pic = retina.Picture.new("p", move img)
+        let .Some(c) = retina.Cleaner.begin(pic, marked(120, 90, 50, 40, 66, 54), 1) else { assert false; return }
+        while c.step() {}
+        assert c.done
+        let (x, y, patch) = c.patch()
+        let got = pic.levels[0].clone()
+        retina.lay_over(mut got, x, y, patch)
+        let (off, n) = (0i64, 0i64)
+        for v in 40..54u64 { for u in 50..66u64 { for k in 0..3u64 {
+            let i = (v * 120 + u) * 4 + k
+            off += std.i64.abs(got.pixels[i].to_i64() - want.pixels[i].to_i64())
+            n += 1
+        } } }
+        // The stripes carry on, in the light they were in.
+        assert off / n < 8
+        // Away from it nothing has changed.
+        for i in 0..120 * 30 * 4u64 { if got.pixels[i] != want.pixels[i] { assert false } }
+    }
+}
+
+test "there is nothing to do without paint, or without anything left to copy" {
+    let pic = retina.Picture.new("p", cloth(60, 60))
+    assert retina.Cleaner.begin(pic, marked(60, 60, 0, 0, 0, 0), 1) is .None
+    assert retina.Cleaner.begin(pic, marked(60, 60, 0, 0, 60, 60), 1) is .None
+}
+
+test "a removal at the very edge, and in a corner, finishes" {
+    provide { std.tasks.PoolTasks } {
+        let img = cloth(80, 60)
+        blot(mut img, 0, 0, 14, 12)
+        let pic = retina.Picture.new("p", move img)
+        let .Some(c) = retina.Cleaner.begin(pic, marked(80, 60, 0, 0, 14, 12), 1) else { assert false; return }
+        while c.step() {}
+        let (x, y, patch) = c.patch()
+        assert x == 0 && y == 0
+        for i in 0..patch.pixels.len() / 4 { if patch.pixels[i * 4 + 3] > 0 { assert patch.pixels[i * 4 + 1] > 60 } }
+    }
+}
+
+test "a line drawn around something takes in what is inside" {
+    let s = marked(40, 40, 10, 10, 30, 30)
+    for y in 13..27u64 { for x in 13..27u64 { s.px[y * 40 + x] = 0 } }
+    s.fill_in()
+    assert s.px == marked(40, 40, 10, 10, 30, 30).px
+    // One with a way out is left open.
+    for y in 13..27u64 { for x in 13..30u64 { s.px[y * 40 + x] = 0 } }
+    let was = s.px.clone()
+    s.fill_in()
+    assert s.px == was
+    // Right up against the sides too.
+    let e = marked(20, 20, 0, 0, 20, 20)
+    for y in 2..18u64 { for x in 2..18u64 { e.px[y * 20 + x] = 0 } }
+    e.fill_in()
+    assert !e.px.contains(0)
+}
+
+test "a cleaned-up photo keeps its original and can be read again" {
+    provide { std.sys.MemFs } {
+        let img = cloth(40, 30)
+        let first = retina.put_object("/d", image.png_encode(img)?)?
+        let assets = retina.Assets { faces: [], pictures: [] }
+        let pic = assets.read_picture("/d", first)?
+        assert pic.base == ""
+        let patch = image.Image { w: 2, h: 1, pixels: [9, 8, 7, 255, 1, 1, 1, 0] }
+        let one = retina.touch_up("/d", pic, 5, 6, patch)?
+        let two = retina.touch_up("/d", one, 38, 29, patch)?
+        assert one.hash != first && two.hash != one.hash && one.base == first && two.base == first
+        let at = (6 * 40 + 5) * 4u64
+        assert two.levels[0].pixels[at..at + 3] == [9u8, 8, 7]
+        // The clear part of a patch leaves the photo as it is.
+        assert two.levels[0].pixels[at + 4] == img.pixels[at + 4]
+        // The same from disk, and from an original that is in memory.
+        assert assets.read_picture("/d", two.hash)?.levels[0].pixels == two.levels[0].pixels
+        assets.pictures.push(move pic)
+        let again = assets.read_picture("/d", two.hash)?
+        assert again.levels[0].pixels == two.levels[0].pixels && again.base == first
+        // Undone ones are let go; the original stays, to make them again quickly.
+        assets.pictures.push(move one)
+        assets.pictures.push(move two)
+        let d = retina.Doc.new(10.0, 10.0)
+        let _ = d.add(retina.Layer { id: 0, kind: .Image, name: "p", blob: again.hash.clone() })
+        assets.prune(d)
+        assert assets.pictures.len() == 2 && assets.picture(first) is .Some(_) && assets.picture(again.hash) is .Some(_)
+    }
+}
