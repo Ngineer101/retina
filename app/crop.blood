@@ -1,0 +1,248 @@
+/// The crop tool. While it is open the canvas shows the whole photo by itself, upright, with a box
+/// over what stays. The design isn't touched until Done, which saves one version.
+namespace retina
+
+pub struct Crop {
+    pub layer: u64
+    pub blob: str
+    /// The photo's size in pixels.
+    pub iw: f32
+    pub ih: f32
+    pub box: retina.CropBox
+    /// The box as it was on opening.
+    pub was: retina.CropBox
+    /// Width over height, or 0 for any shape.
+    pub ratio: f32 = 0.0
+    /// Crop the page to the same box; only offered for an upright photo.
+    pub page: bool = false
+    pub upright: bool = true
+    /// The whole photo as a page, for the canvas.
+    pub doc: retina.Doc
+    /// The view to go back to.
+    pub cam: retina.Camera
+    pub fitted: bool
+}
+
+/// The document on the canvas: the design, or the whole photo while cropping.
+pub fn App.shown(a: retina.App) -> retina.Doc {
+    match a.crop { .Some(k) => k.doc.clone(), .None => a.doc.clone() }
+}
+
+pub fn App.shown_size(a: retina.App) -> (f32, f32) {
+    match a.crop { .Some(k) => (k.doc.w, k.doc.h), .None => (a.doc.w, a.doc.h) }
+}
+
+/// Opens the tool on the selected photo.
+pub fn App.start_crop(mut a: retina.App) {
+    let .Some(i) = a.current() else { return }
+    let l = a.doc.layers[i].clone()
+    if !(l.kind is .Image) || l.solid is .Some(_) { return }
+    let .Some(p) = a.assets.picture(l.blob) else { return }
+    let iw = a.assets.pictures[p].levels[0].w.to_f32()
+    let ih = a.assets.pictures[p].levels[0].h.to_f32()
+    let was = retina.crop_of(l, iw, ih)
+    let doc = retina.Doc.new(was.full_w, was.full_h)
+    doc.bg = a.doc.bg
+    let _ = doc.add(retina.Layer { id: 0, kind: .Image, name: l.name.clone(), w: was.full_w, h: was.full_h, blob: l.blob.clone(), adjust: l.adjust })
+    // A photo that is the whole design is most likely being cropped as a photo, page and all.
+    let covers = l.x <= 0.5 && l.y <= 0.5 && l.x + l.w >= a.doc.w - 0.5 && l.y + l.h >= a.doc.h - 0.5
+    let upright = l.rot == 0.0
+    a.crop = .Some(retina.Crop {
+        layer: l.id, blob: l.blob.clone(), iw, ih, box: was, was, page: upright && covers && a.doc.layers.len() == 1, upright
+        doc: move doc, cam: a.cam, fitted: a.fitted
+    })
+    a.grab = .None
+    a.reframing = false
+    a.panel = .None
+    a.hover = 0
+    a.fit()
+}
+
+/// Closes the tool, leaving the design as it is.
+pub fn App.end_crop(mut a: retina.App) {
+    let .Some(k) = a.crop else { return }
+    a.cam = k.cam
+    a.fitted = k.fitted
+    a.crop = .None
+    a.grab = .None
+    a.refit()
+}
+
+pub fn App.finish_crop(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(k) = a.crop else { return }
+    let (id, blob, b, was, page, iw, ih) = (k.layer, k.blob.clone(), k.box, k.was, k.page, k.iw, k.ih)
+    a.end_crop()
+    // An AI result may have replaced the photo in the meantime.
+    let .Some(i) = a.doc.index_of(id) else { return }
+    if a.doc.layers[i].blob != blob { a.say("The photo changed while you were cropping. Crop it again.", mut c); return }
+    let before = a.doc.clone()
+    if page { retina.crop_page(mut a.doc, i, b, iw, ih) } else if !(b == was) { a.doc.layers[i] = retina.crop_to(a.doc.layers[i], b, iw, ih) }
+    if before == a.doc { return }
+    if before.w != a.doc.w || before.h != a.doc.h { a.fit() }
+    a.commit("Cropped ${a.doc.layers[i].name}", mut c)
+}
+
+/// Answers a message while the tool is open. Gives it back when it has nothing to do with cropping;
+/// anything that would edit the design underneath is dropped.
+pub fn App.crop_message(mut a: retina.App, move m: retina.Msg, mut c: ui.Cmds<retina.Msg>) -> Option<retina.Msg> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(k) = a.crop.clone() else { return .Some(move m) }
+    match move m {
+        .Press { x, y, clicks: _, shift: _ } => {
+            if a.space { a.grab = .Pan { x, y }; return .None }
+            let frame = crop_frame(k)
+            for n in 0..8u64 {
+                let (hx, hy) = retina.HANDLES[n]
+                let (qx, qy) = retina.handle_at(frame, a.cam, hx, hy)
+                if retina.has_handle(frame, a.cam, n) && near(x, y, qx, qy) {
+                    a.grab = .Crop { hx, hy, x: 0.0, y: 0.0, from: k.box }
+                    return .None
+                }
+            }
+            let px = (x - a.cam.ox) / a.cam.scale
+            let py = (y - a.cam.oy) / a.cam.scale
+            a.grab = if frame.contains(px, py, 0.0) { .Crop { hx: 0.0, hy: 0.0, x: px, y: py, from: k.box } } else { .Pan { x, y } }
+        }
+        .Hover { x, y, shift } => {
+            let .Crop { hx, hy, x: fx, y: fy, from } = a.grab else {
+                if a.grab is .Pan { .. } { return .Some(.Hover { x, y, shift }) }
+                return .None
+            }
+            let px = (x - a.cam.ox) / a.cam.scale
+            let py = (y - a.cam.oy) / a.cam.scale
+            // Shift holds the shape the box has now.
+            let ratio = if k.ratio == 0.0 && shift { from.w / from.h } else { k.ratio }
+            k.box = if hx == 0.0 && hy == 0.0 { from.moved(from.x + px - fx, from.y + py - fy) } else { from.dragged(hx, hy, px, py, ratio) }
+            a.crop = .Some(move k)
+        }
+        .Release => { a.grab = .None }
+        .Key { key, mods, repeat } => {
+            let step: f32 = if mods.shift { 10.0 } else { 1.0 }
+            match key {
+                .Space => { a.space = true }
+                .Enter => { if !repeat { a.finish_crop(mut c) } }
+                .Escape => a.end_crop()
+                .Left => { k.box = k.box.moved(k.box.x - step, k.box.y); a.crop = .Some(move k) }
+                .Right => { k.box = k.box.moved(k.box.x + step, k.box.y); a.crop = .Some(move k) }
+                .Up => { k.box = k.box.moved(k.box.x, k.box.y - step); a.crop = .Some(move k) }
+                .Down => { k.box = k.box.moved(k.box.x, k.box.y + step); a.crop = .Some(move k) }
+                _ => {}
+            }
+        }
+        .CropShape(r) => {
+            k.ratio = r
+            k.box = k.box.shaped(r)
+            a.crop = .Some(move k)
+            c.focus(stage_id())
+        }
+        .CropPage(on) => { k.page = on && k.upright; a.crop = .Some(move k); c.focus(stage_id()) }
+        .CropReset => {
+            k.ratio = 0.0
+            k.box = retina.CropBox { x: 0.0, y: 0.0, w: k.box.full_w, h: k.box.full_h, full_w: k.box.full_w, full_h: k.box.full_h }
+            a.crop = .Some(move k)
+            c.focus(stage_id())
+        }
+        .CropDone => { a.finish_crop(mut c); c.focus(stage_id()) }
+        .Escape | .Undo | .CropCancel => { a.end_crop(); c.focus(stage_id()) }
+        .Restart => { a.finish_crop(mut c); return .Some(.Restart) }
+        .Wheel { x, y, dx, dy, zoom } => return .Some(.Wheel { x, y, dx, dy, zoom })
+        .KeyUp { key } => return .Some(.KeyUp { key })
+        .StartAi(n) => return .Some(.StartAi(n))
+        .PollAi(n) => return .Some(.PollAi(n))
+        .LandAi(n) => return .Some(.LandAi(n))
+        .Sweep(dir) => return .Some(.Sweep(move dir))
+        .ClearToast(n) => return .Some(.ClearToast(n))
+        .LookUpdate(n) => return .Some(.LookUpdate(n))
+        .ZoomFit => return .Some(.ZoomFit)
+        .ZoomIn => return .Some(.ZoomIn)
+        .ZoomOut => return .Some(.ZoomOut)
+        .CheckUpdate => return .Some(.CheckUpdate)
+        .Save => return .Some(.Save)
+        _ => {}
+    }
+    .None
+}
+
+/// The box as a layer, to share the handles that layers have.
+priv fn crop_frame(k: retina.Crop) -> retina.Layer {
+    retina.Layer { id: 0, kind: .Rect, name: "", x: k.box.x, y: k.box.y, w: k.box.w, h: k.box.h }
+}
+
+/// Dims what goes, and draws the box with its thirds and handles.
+pub fn crop_marks(a: retina.App, k: retina.Crop, mut c: ui.canvas.Ctx) {
+    let f = crop_frame(k)
+    let s = a.cam.scale
+    let (x0, y0) = (a.cam.ox, a.cam.oy)
+    let (x3, y3) = (x0 + k.box.full_w * s, y0 + k.box.full_h * s)
+    let (x1, y1) = (x0 + k.box.x * s, y0 + k.box.y * s)
+    let (x2, y2) = (x1 + k.box.w * s, y1 + k.box.h * s)
+    shade(mut c, x0, y0, x3, y1)
+    shade(mut c, x0, y2, x3, y3)
+    shade(mut c, x0, y1, x1, y2)
+    shade(mut c, x2, y1, x3, y2)
+    let thin = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0xffffff, 0.5) }
+    for t in [0.0 - 0.1666667f32, 0.1666667] {
+        c.line(spot(f, a.cam, t * f.w, 0.0 - f.h * 0.5), spot(f, a.cam, t * f.w, f.h * 0.5), thin)
+        c.line(spot(f, a.cam, 0.0 - f.w * 0.5, t * f.h), spot(f, a.cam, f.w * 0.5, t * f.h), thin)
+    }
+    outline(f, a.cam, mut c, ui.canvas.StrokeStyle { width: 1.5, ink: ink(0xffffff) })
+    for n in 0..8u64 {
+        let (hx, hy) = retina.HANDLES[n]
+        if retina.has_handle(f, a.cam, n) { knob_dot(a, f, mut c, hx, hy) }
+    }
+}
+
+priv fn shade(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if x1 - x0 < 0.01 || y1 - y0 < 0.01 { return }
+    let dark = ui.Color.from_rgb(0x000000, 0.82)
+    let (p, q) = (ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1))
+    c.tri_solid(p, ui.canvas.Pt.new(x1, y0), q, dark, 0)
+    c.tri_solid(p, q, ui.canvas.Pt.new(x0, y1), dark, 0)
+}
+
+/// Shapes, what to crop, and the way out, where the adjustments usually are.
+pub fn crop_panel(k: retina.Crop, mut v: ui.View<retina.Msg>) {
+    let shapes: [(str, f32); 9] = [
+        ("Free", 0.0), ("Original", k.iw / k.ih), ("1:1", 1.0)
+        ("4:5", 0.8), ("2:3", 2.0 / 3.0), ("9:16", 9.0 / 16.0)
+        ("5:4", 1.25), ("3:2", 1.5), ("16:9", 16.0 / 9.0)
+    ]
+    // An original in a common shape would otherwise light up two buttons.
+    let lit: u64 = 0
+    for n in 0..9u64 { let (_, r) = shapes[8 - n]; if r == k.ratio { lit = 8 - n } }
+    v.col("crop-at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 70.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+        let s = card(mut v, 12.0, 18.0)
+        v.col("crop", ui.Box { style: s, w: fixed(PANEL_W + 26.0), h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                let t = type_of(mut v, 13.0, true, INK)
+                v.text("name", "Crop", t)
+                v.space()
+                // The size of what is kept, in the photo's own pixels.
+                let px = k.iw / k.box.full_w
+                let q = type_of(mut v, 12.0, false, SOFT)
+                v.text("size", "${std.f32.round(k.box.w * px).to_i64()} × ${std.f32.round(k.box.h * px).to_i64()} px", q)
+            }
+            for r in 0..3u64 {
+                v.row_at("shapes", r, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    for n in r * 3..r * 3 + 3 {
+                        let (name, ratio) = shapes[n]
+                        choice(mut v, name, name, n == lit, .Fill, .CropShape(ratio))
+                    }
+                }
+            }
+            if k.upright {
+                heading(mut v, "what", "Apply to")
+                v.row("page", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    choice(mut v, "only", "Photo", !k.page, .Fill, .CropPage(false))
+                    choice(mut v, "both", "Photo and page", k.page, .Fill, .CropPage(true))
+                }
+            }
+            v.spacer("gap", fixed(1.0), fixed(4.0))
+            v.row("out", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                choice(mut v, "reset", "Reset", false, .Fill, .CropReset)
+                choice(mut v, "cancel", "Cancel", false, .Fill, .CropCancel)
+                choice(mut v, "done", "Done", true, .Fill, .CropDone)
+            }
+        }
+        solid(mut v)
+    }
+}

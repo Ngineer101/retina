@@ -12,6 +12,8 @@ pub enum Grab {
     Turn { from: f32, rot: f32 }
     /// Sliding a picture inside its frame.
     Reframe { x: f32, y: f32, px: f32, py: f32 }
+    /// Dragging the crop box's side or corner, or with 0, 0 the whole box from a point on the photo.
+    Crop { hx: f32, hy: f32, x: f32, y: f32, from: retina.CropBox }
 }
 
 @derive(Copy, Eq)
@@ -43,6 +45,9 @@ pub enum Msg {
     ZoomFit, ZoomIn, ZoomOut
     Reorder(retina.Order)
     AddText, AddRect, AddEllipse, AddImage, AddSolid
+    Crop, CropDone, CropCancel, CropReset
+    CropShape(f32)
+    CropPage(bool)
     Shape(retina.Form)
     Made(retina.Stuff)
     SolidText(str)
@@ -157,6 +162,8 @@ pub struct App {
     pub fresh_text: bool = false
     /// Dragging moves the picture in its frame rather than the layer.
     pub reframing: bool = false
+    /// The crop tool, while it is open.
+    pub crop: Option<retina.Crop> = .None
     pub space: bool = false
     /// Which end of the gradient the swatches set.
     pub second: bool = false
@@ -320,7 +327,10 @@ priv fn show_head(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys
     try { next = .Some(a.repo.doc_at(a.repo.refs.head)?) } catch { _ => {} }
     match move next {
         .Some(d) => {
+            a.end_crop()
+            let reshaped = d.w != a.doc.w || d.h != a.doc.h
             a.doc = move d
+            if reshaped { a.refit() }
             if !retina.load_assets(mut a.assets, dir, a.doc) { a.say("An image in this version is missing or damaged.", mut c) }
             if a.doc.index_of(a.sel) is .None { a.sel = 0 }
             a.caret = .None
@@ -363,13 +373,14 @@ pub fn App.load_recents(mut a: retina.App) needs { std.sys.Fs } {
 pub fn App.fit(mut a: retina.App) {
     // Room for the bars above and below, and the history strip when it is open.
     let top: f32 = 68.0
-    let bottom: f32 = if a.history { 216.0 } else { 88.0 }
-    let left: f32 = if !a.ai { 288.0 } else if a.layers { 254.0 } else { 40.0 }
-    let right: f32 = if a.ai { retina.AI_W + 70.0 } else { 288.0 }
+    let bottom: f32 = if a.history && a.crop is .None { 216.0 } else { 88.0 }
+    let (dw, dh) = a.shown_size()
+    let left: f32 = if !a.ai || a.crop is .Some(_) { 288.0 } else if a.layers { 254.0 } else { 40.0 }
+    let right: f32 = if a.ai && a.crop is .None { retina.AI_W + 70.0 } else { 288.0 }
     let w = std.f32.max(a.vw - left - right, a.vw * 0.35)
     let h = std.f32.max(a.vh - top - bottom, 80.0)
-    let s = std.f32.min(w / a.doc.w, h / a.doc.h)
-    a.cam = retina.Camera { scale: s, ox: left + (a.vw - left - right - a.doc.w * s) * 0.5, oy: top + (h - a.doc.h * s) * 0.5 }
+    let s = std.f32.min(w / dw, h / dh)
+    a.cam = retina.Camera { scale: s, ox: left + (a.vw - left - right - dw * s) * 0.5, oy: top + (h - dh * s) * 0.5 }
     a.fitted = true
 }
 
@@ -516,7 +527,7 @@ priv fn press(mut a: retina.App, x: f32, y: f32, clicks: u32, mut c: ui.Cmds<ret
 
 pub fn text_layout(l: retina.Layer, f: retina.Face) -> retina.Layout { retina.lay_out(f, l.text, l.size, l.w, l.leading, l.tracking, l.align) }
 
-priv fn near(ax: f32, ay: f32, bx: f32, by: f32) -> bool { std.f32.abs(ax - bx) <= 9.0 && std.f32.abs(ay - by) <= 9.0 }
+pub fn near(ax: f32, ay: f32, bx: f32, by: f32) -> bool { std.f32.abs(ax - bx) <= 9.0 && std.f32.abs(ay - by) <= 9.0 }
 
 priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
     let px = (x - a.cam.ox) / a.cam.scale
@@ -570,6 +581,8 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
             if shift || std.f32.abs(r - square) < 0.05 { r = square }
             a.doc.layers[i].rot = std.f32.rem_euclid(r + 3.1415927, 6.2831855) - 3.1415927
         }
+        // The crop tool moves its own box.
+        .Crop { .. } => {}
         .Reframe { x: fx, y: fy, px: ox, py: oy } => {
             let .Some(i) = a.current() else { return }
             if a.doc.layers[i].solid is .Some(s) {
@@ -759,6 +772,10 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
     // Typing 3D words saves one version when it pauses or something else is done, not one per letter.
     let quiet = match m { .SolidText(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) => true, _ => false }
     if a.retyped && !quiet { a.commit("Edited 3D text", mut c) }
+    if a.crop is .Some(_) {
+        let .Some(rest) = a.crop_message(move m, mut c) else { return move c }
+        m = move rest
+    }
     match move m {
         .Press { x, y, clicks, shift } => { let _ = shift; press(mut a, x, y, clicks, mut c) }
         .Hover { x, y, shift } => drag(mut a, x, y, shift)
@@ -836,6 +853,9 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             a.fresh_text = true
             c.focus(stage_id())
         }
+        .Crop => { a.start_crop(); c.focus(stage_id()) }
+        // Only sent by the crop tool, which answers them itself.
+        .CropDone | .CropCancel | .CropReset | .CropShape(_) | .CropPage(_) => {}
         .AddRect => {
             finish_text(mut a, mut c)
             let s = std.f32.round(std.f32.min(a.doc.w, a.doc.h) * 0.4)
@@ -1115,6 +1135,7 @@ priv fn stage_key(mut a: retina.App, key: ui.KeyIn, mods: ui.Mods, repeat: bool,
             if mods.cmd || mods.ctrl || repeat { return }
             match ch {
                 't' => c.send(.AddText), 'd' => c.send(.AddSolid), 'r' => c.send(.AddRect), 'o' => c.send(.AddEllipse)
+                'c' => c.send(.Crop)
                 'i' => c.send(.AddImage), 'h' => c.send(.ToggleHistory), 'l' => c.send(.ToggleLayers), 'a' => c.send(.ToggleAi)
                 _ => {}
             }

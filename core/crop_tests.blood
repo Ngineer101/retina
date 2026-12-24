@@ -1,0 +1,99 @@
+namespace retina
+
+priv fn about(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+priv fn photo() -> retina.Layer { retina.Layer { id: 1, kind: .Image, name: "p", blob: "p", x: 20.0, y: 10.0, w: 200.0, h: 100.0 } }
+
+/// Where a photo pixel, measured from the photo's corner in artboard units, lands on the page.
+priv fn lands(l: retina.Layer, b: retina.CropBox, x: f32, y: f32) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(l.rot)
+    let dx = x - b.x - b.w * 0.5
+    let dy = y - b.y - b.h * 0.5
+    (l.x + l.w * 0.5 + dx * c - dy * s, l.y + l.h * 0.5 + dx * s + dy * c)
+}
+
+test "a crop leaves every kept pixel where it was and opens again as it was made" {
+    for rot in [0.0f32, 0.6, 0.0 - 2.1] {
+        let l = photo()
+        l.rot = rot
+        l.zoom = 1.5
+        l.pan_x = 0.4
+        l.pan_y = 0.0 - 0.7
+        let was = retina.crop_of(l, 400.0, 300.0)
+        assert about(was.full_w, 300.0) && about(was.full_h, 225.0)
+        let b = was
+        b.x = 30.0
+        b.y = 100.0
+        b.w = 90.0
+        b.h = 120.0
+        let n = retina.crop_to(l, b, 400.0, 300.0)
+        let (ax, ay) = lands(l, was, 60.0, 140.0)
+        let (bx, by) = lands(n, b, 60.0, 140.0)
+        assert about(ax, bx) && about(ay, by)
+        let again = retina.crop_of(n, 400.0, 300.0)
+        assert about(again.x, 30.0) && about(again.y, 100.0) && about(again.w, 90.0) && about(again.h, 120.0)
+        assert about(again.full_w, 300.0) && about(again.full_h, 225.0)
+    }
+}
+
+test "the pixels kept are the ones that were in the box" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Four flat quarters: red, green, blue, white.
+        let px: Vec<u8> = []
+        for y in 0..80u64 {
+            for x in 0..80u64 {
+                let (r, g, b) = if y < 40 { if x < 40 { (255u8, 0u8, 0u8) } else { (0u8, 255u8, 0u8) } } else if x < 40 { (0u8, 0u8, 255u8) } else { (255u8, 255u8, 255u8) }
+                for v in [r, g, b, 255u8] { px.push(v) }
+            }
+        }
+        let assets = retina.Assets { faces: [], pictures: [retina.Picture.new("p", image.Image { w: 80, h: 80, pixels: px })] }
+        let d = retina.Doc.new(80.0, 80.0)
+        let _ = d.add(retina.Layer { id: 0, kind: .Image, name: "p", blob: "p", w: 80.0, h: 80.0 })
+        let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "r", x: 60.0, y: 20.0, w: 10.0, h: 10.0 })
+        let b = retina.crop_of(d.layers[0], 80.0, 80.0)
+        b.x = 30.0
+        b.y = 10.0
+        b.w = 50.0
+        b.h = 25.0
+        retina.crop_page(mut d, 0, b, 80.0, 80.0)
+        assert d.w == 50.0 && d.h == 25.0
+        assert about(d.layers[1].x, 30.0) && about(d.layers[1].y, 10.0)
+        let img = retina.render_page(d, assets, 1.0)
+        assert img.w == 50 && img.h == 25
+        // Red ends ten in, and green reaches the far corner.
+        assert img.pixels[(12 * 50 + 4) * 4] == 255 && img.pixels[(12 * 50 + 4) * 4 + 1] == 0
+        assert img.pixels[(24 * 50 + 49) * 4] == 0 && img.pixels[(24 * 50 + 49) * 4 + 1] == 255
+    }
+}
+
+test "dragging stays on the photo and keeps a chosen shape" {
+    let b = retina.CropBox { x: 50.0, y: 20.0, w: 100.0, h: 50.0, full_w: 300.0, full_h: 200.0 }
+    let free = b.dragged(1.0, 1.0, 900.0, 90.0, 0.0)
+    assert about(free.x, 50.0) && about(free.w, 250.0) && about(free.h, 70.0)
+    for h in retina.HANDLES {
+        let (hx, hy) = h
+        for p in [(0.0f32 - 500.0, 0.0f32 - 500.0), (900.0, 900.0), (120.0, 60.0), (0.0f32 - 500.0, 900.0)] {
+            let (px, py) = p
+            let n = b.dragged(hx, hy, px, py, 1.5)
+            assert about(n.w, n.h * 1.5) && n.w > 1.0
+            assert n.x > 0.0 - 0.01 && n.y > 0.0 - 0.01 && n.x + n.w < 300.01 && n.y + n.h < 200.01
+            // The far side doesn't move.
+            if hx > 0.0 { assert about(n.x, b.x) }
+            if hx < 0.0 { assert about(n.x + n.w, 150.0) }
+            if hy > 0.0 { assert about(n.y, b.y) }
+            if hy < 0.0 { assert about(n.y + n.h, 70.0) }
+        }
+    }
+    let m = b.moved(0.0 - 40.0, 900.0)
+    assert about(m.x, 0.0) && about(m.y, 150.0) && about(m.w, 100.0)
+}
+
+test "a new shape is the largest that fits, or keeps a tight crop's area" {
+    let all = retina.CropBox { x: 0.0, y: 0.0, w: 300.0, h: 200.0, full_w: 300.0, full_h: 200.0 }
+    let sq = all.shaped(1.0)
+    assert about(sq.w, 200.0) && about(sq.x, 50.0) && about(sq.y, 0.0)
+    let wide = sq.shaped(16.0 / 9.0)
+    assert about(wide.w, 300.0) && about(wide.h, 168.75)
+    let tight = retina.CropBox { x: 0.0, y: 0.0, w: 40.0, h: 40.0, full_w: 300.0, full_h: 200.0 }.shaped(4.0)
+    assert about(tight.w, 80.0) && about(tight.h, 20.0) && about(tight.x, 0.0) && about(tight.y, 10.0)
+}

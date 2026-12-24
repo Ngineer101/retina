@@ -212,13 +212,14 @@ pub fn thumb(a: retina.App, mut v: ui.View<retina.Msg>, version: str, w: f32, h:
 }
 
 priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let (page_w, page_h) = a.shown_size()
     v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         let base = v.style(ui.Style { bg: .Some(ink(FLOOR)) })
         v.rect("floor", ui.Box { style: base, w: .Fill, h: .Fill })
         // A hairline just outside the page keeps a dark page's edge visible.
         v.col("page-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.cam.ox - 1.0, top: a.cam.oy - 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             let s = v.style(ui.Style { bg: .Some(ink(FLOOR)), border: .Some(ink(FAINT)), border_w: 1.0, transition: .Snap })
-            v.rect("page", ui.Box { style: s, w: fixed(a.doc.w * a.cam.scale + 2.0), h: fixed(a.doc.h * a.cam.scale + 2.0) })
+            v.rect("page", ui.Box { style: s, w: fixed(page_w * a.cam.scale + 2.0), h: fixed(page_h * a.cam.scale + 2.0) })
         }
         if !a.shot.is_none() {
             let k = a.cam.scale
@@ -227,7 +228,7 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
                 v.image_styled("art", ui.Size { w: a.shot_w * k, h: a.shot_h * k }, a.shot, s)
             }
         }
-        if a.job is .Some(j) && j.design == a.repo.dir { retina.ai_glow(a, j, mut v) }
+        if a.job is .Some(j) && j.design == a.repo.dir && a.crop is .None { retina.ai_glow(a, j, mut v) }
         v.canvas("marks", ui.Size { w: v.vw, h: v.vh }) { mut c, _t => marks(a, mut c) }
     }
     v.on_input { move e =>
@@ -252,6 +253,8 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
     v.on_key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
     v.on_key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
     v.on_key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
+    // Cropping is a moment on its own: everything else steps back until it is done.
+    if a.crop is .Some(k) { retina.crop_panel(k, mut v); return }
     if a.layers { layer_list(a, mut v) }
     if a.ai { retina.ai_panel(a, mut v) } else { inspector(a, mut v) }
     if a.history { film(a, mut v) }
@@ -261,6 +264,7 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
 
 /// Selection, handles, guides and the caret, drawn over the artwork at full sharpness.
 priv fn marks(a: retina.App, mut c: ui.canvas.Ctx) {
+    if a.crop is .Some(k) { retina.crop_marks(a, k, mut c); return }
     let blue = ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) }
     if a.hover != 0 && a.hover != a.sel && a.grab is .None {
         if a.doc.index_of(a.hover) is .Some(h) { outline(a.doc.layers[h], a.cam, mut c, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(BLUE, 0.5) }) }
@@ -307,7 +311,7 @@ priv fn marks(a: retina.App, mut c: ui.canvas.Ctx) {
     knob_dot(a, l, mut c, 0.0, 2.0)
 }
 
-priv fn knob_dot(a: retina.App, l: retina.Layer, mut c: ui.canvas.Ctx, hx: f32, hy: f32) {
+pub fn knob_dot(a: retina.App, l: retina.Layer, mut c: ui.canvas.Ctx, hx: f32, hy: f32) {
     let (x, y) = retina.handle_at(l, a.cam, hx, hy)
     c.arc(ui.canvas.Pt.new(x, y), 2.4, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 4.8, ink: ink(0xffffff) })
     c.arc(ui.canvas.Pt.new(x, y), 4.8, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) })
@@ -435,7 +439,7 @@ priv fn layer_list(a: retina.App, mut v: ui.View<retina.Msg>) {
     }
 }
 
-const PANEL_W: f32 = 232.0
+pub const PANEL_W: f32 = 232.0
 
 /// A labelled value that is dragged anywhere along its width; double-width targets, no tiny thumb.
 pub fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f32, hi: f32) {
@@ -502,6 +506,7 @@ priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
                     v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                         let n = type_of(mut v, 13.0, true, INK)
                         v.text_box("name", l.name, .Fill, fixed(18.0), n)
+                        if l.kind is .Image && l.solid is .None { tool(mut v, "crop", "Crop", .Crop, 26.0, false, true, .Crop) }
                         tool(mut v, "copy", "Duplicate", .Copy, 26.0, false, true, .Duplicate)
                         tool(mut v, "trash", "Delete", .Trash, 26.0, false, true, .Delete)
                     }
