@@ -1,0 +1,337 @@
+/// Layer groups, and working on several layers at once. A group's layers sit together in the paint
+/// order, and a layer is in at most one group.
+namespace retina
+
+@derive(Eq, Show, std.Json)
+pub struct Group {
+    /// Shares its numbering with layers.
+    pub id: u64
+    pub name: str
+    pub hidden: bool = false
+    pub opacity: f32 = 1.0
+}
+
+/// A row of the layer list: a layer, or the heading of a group with its layers under it.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub id: u64
+    pub heading: bool
+    /// The group this is in or heads, or 0.
+    pub group: u64
+    /// The layers it stands for, in the paint order.
+    pub lo: u64
+    pub hi: u64
+    /// Its layers are listed under it.
+    pub open: bool
+}
+
+/// Where dragged rows would land.
+@derive(Copy, Eq, Show)
+pub struct Drop {
+    /// The place in the paint order, counted before anything moves.
+    pub at: u64
+    pub into: u64
+    /// The gap between rows to mark, or with `onto` the heading itself.
+    pub gap: u64
+    pub onto: bool = false
+}
+
+pub fn Doc.group_at(d: retina.Doc, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..d.groups.len() { if d.groups[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Doc.members(d: retina.Doc, group: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if group != 0 { for l in d.layers { if l.group == group { out.push(l.id) } } }
+    out
+}
+
+/// Whether the layer at `i` is hidden, by itself or with its group.
+pub fn Doc.is_hidden(d: retina.Doc, i: u64) -> bool {
+    if d.layers[i].hidden { return true }
+    match d.group_at(d.layers[i].group) { .Some(g) => d.groups[g].hidden, .None => false }
+}
+
+pub fn Doc.group_opacity(d: retina.Doc, i: u64) -> f32 {
+    match d.group_at(d.layers[i].group) { .Some(g) => std.f32.clamp(d.groups[g].opacity, 0.0, 1.0), .None => 1.0 }
+}
+
+/// The run of layers that moves with the one at `i` when nothing is being edited inside a group.
+pub fn Doc.run(d: retina.Doc, i: u64) -> (u64, u64) {
+    let g = d.layers[i].group
+    let (lo, hi) = (i, i + 1)
+    if g == 0 { return (lo, hi) }
+    while lo > 0 && d.layers[lo - 1].group == g { lo -= 1 }
+    while hi < d.layers.len() && d.layers[hi].group == g { hi += 1 }
+    (lo, hi)
+}
+
+/// The group that `ids` are all of, and nothing more.
+pub fn Doc.whole_group(d: retina.Doc, ids: Vec<u64>) -> Option<u64> {
+    if ids.is_empty() { return .None }
+    let .Some(i) = d.index_of(ids[0]) else { return .None }
+    let g = d.layers[i].group
+    let all = d.members(g)
+    if g == 0 || all.len() != ids.len() { return .None }
+    for id in all { if !ids.contains(id) { return .None } }
+    .Some(g)
+}
+
+/// Forgets groups that have nothing left in them.
+pub fn Doc.tidy(mut d: retina.Doc) {
+    let used: Vec<u64> = []
+    for l in d.layers { if l.group != 0 { used.push(l.group) } }
+    d.groups.retain { g => used.contains(g.id) }
+}
+
+/// Moves layers to `at` in the paint order, keeping their own order. Into a group, or with 0 out on
+/// the page, where a group that moves whole stays a group.
+pub fn Doc.place(mut d: retina.Doc, ids: Vec<u64>, at: u64, into: u64) {
+    let whole: Vec<u64> = []
+    for g in d.groups {
+        let all = true
+        for id in d.members(g.id) { if !ids.contains(id) { all = false } }
+        if all { whole.push(g.id) }
+    }
+    let below: Vec<retina.Layer> = []
+    let moved: Vec<retina.Layer> = []
+    let above: Vec<retina.Layer> = []
+    for i in 0..d.layers.len() {
+        let l = d.layers[i].clone()
+        if ids.contains(l.id) {
+            if into != 0 { l.group = into } else if !whole.contains(l.group) { l.group = 0 }
+            moved.push(move l)
+        } else if i < at { below.push(move l) } else { above.push(move l) }
+    }
+    for l in moved { below.push(l.clone()) }
+    for l in above { below.push(l.clone()) }
+    d.layers = move below
+    d.tidy()
+}
+
+/// Puts layers in a new group where the topmost of them is, and returns its id. A group taken in
+/// whole becomes part of the new one.
+pub fn Doc.group(mut d: retina.Doc, ids: Vec<u64>) -> u64 {
+    let top: u64 = 0
+    for i in 0..d.layers.len() { if ids.contains(d.layers[i].id) { top = i } }
+    let (_, at) = d.run(top)
+    let id = d.next_id
+    d.next_id += 1
+    let n: u64 = 1
+    loop {
+        let taken = false
+        for g in d.groups { if g.name == "Group $n" { taken = true } }
+        if !taken { break }
+        n += 1
+    }
+    // What a group did to its layers has to outlive it.
+    for g in d.groups.clone() {
+        let any = false
+        for m in d.members(g.id) { if ids.contains(m) { any = true } }
+        if any { d.bake(g.id, ids) }
+    }
+    d.groups.push(retina.Group { id, name: "Group $n" })
+    d.place(ids, at, id)
+    id
+}
+
+/// Gives the layers of `ids` in a group its opacity and whether it is hidden, as they leave it.
+priv fn Doc.bake(mut d: retina.Doc, group: u64, ids: Vec<u64>) {
+    let .Some(g) = d.group_at(group) else { return }
+    let (o, hidden) = (d.groups[g].opacity, d.groups[g].hidden)
+    for i in 0..d.layers.len() {
+        if d.layers[i].group != group || !ids.contains(d.layers[i].id) { continue }
+        d.layers[i].opacity *= o
+        d.layers[i].hidden = d.layers[i].hidden || hidden
+    }
+}
+
+/// Takes a group apart, leaving its layers where they are and looking as they did.
+pub fn Doc.ungroup(mut d: retina.Doc, group: u64) {
+    let ids = d.members(group)
+    d.bake(group, ids)
+    for i in 0..d.layers.len() { if d.layers[i].group == group { d.layers[i].group = 0 } }
+    d.tidy()
+}
+
+/// Moves layers one step up or down among their neighbours. A group counts as one step, except to
+/// its own layers, which stay in it. `false` when there is nowhere to go.
+pub fn Doc.step(mut d: retina.Doc, ids: Vec<u64>, up: bool) -> bool {
+    if ids.is_empty() { return false }
+    // Inside one group, only its own layers are neighbours.
+    let inside: u64 = 0
+    if d.index_of(ids[0]) is .Some(i) { inside = d.layers[i].group }
+    for id in ids { if d.index_of(id) is .Some(i) && d.layers[i].group != inside { inside = 0 } }
+    if d.whole_group(ids) is .Some(_) { inside = 0 }
+    let runs: Vec<(u64, u64)> = []
+    let on: Vec<bool> = []
+    let i: u64 = 0
+    while i < d.layers.len() {
+        let (lo, hi) = if inside != 0 { (i, i + 1) } else { d.run(i) }
+        i = hi
+        if inside != 0 && d.layers[lo].group != inside { continue }
+        let any = false
+        for k in lo..hi { if ids.contains(d.layers[k].id) { any = true } }
+        runs.push((lo, hi))
+        on.push(any)
+    }
+    let n = runs.len()
+    let moved = false
+    for q in 1..n {
+        // From the end they are heading for, so those already there hold their place.
+        let k = if up { n - q } else { q }
+        let (from, to) = if up { (k - 1, k) } else { (k, k - 1) }
+        if on[from] && !on[to] { runs.swap(k - 1, k); on.swap(k - 1, k); moved = true }
+    }
+    if !moved { return false }
+    let base: u64 = if inside != 0 { let (lo, _) = runs[0]; let least = lo; for r in runs { let (a, _) = r; least = std.num.min(least, a) }; least } else { 0 }
+    let old = d.layers.clone()
+    let at = base
+    for r in runs {
+        let (lo, hi) = r
+        for k in lo..hi { d.layers[at] = old[k].clone(); at += 1 }
+    }
+    true
+}
+
+/// Copies layers directly above themselves, a whole group as a new group. Returns the copies.
+pub fn Doc.duplicate(mut d: retina.Doc, ids: Vec<u64>, off: f32) -> Vec<u64> {
+    let whole: Vec<(u64, u64)> = []
+    for g in d.groups.clone() {
+        let all = true
+        for id in d.members(g.id) { if !ids.contains(id) { all = false } }
+        if !all { continue }
+        let n = g.clone()
+        n.id = d.next_id
+        d.next_id += 1
+        whole.push((g.id, n.id))
+        d.groups.push(move n)
+    }
+    let made: Vec<u64> = []
+    let copies: Vec<retina.Layer> = []
+    let top: u64 = 0
+    let shared: Option<u64> = .None
+    let one = true
+    for i in 0..d.layers.len() {
+        if !ids.contains(d.layers[i].id) { continue }
+        top = i
+        let g = d.layers[i].group
+        if shared is .Some(s) && s != g { one = false }
+        shared = .Some(g)
+    }
+    let split = d.whole_group(ids) is .None && one
+    // Copies of some of a group's layers stay in it, just above the topmost.
+    let at = if split { top + 1 } else { let (_, hi) = d.run(top); hi }
+    for i in 0..d.layers.len() {
+        if !ids.contains(d.layers[i].id) { continue }
+        let l = d.layers[i].clone()
+        l.id = d.next_id
+        d.next_id += 1
+        l.x += off
+        l.y += off
+        if !split {
+            let to: u64 = 0
+            for w in whole { let (a, b) = w; if a == l.group { to = b } }
+            l.group = to
+        }
+        made.push(l.id)
+        copies.push(move l)
+    }
+    let out: Vec<retina.Layer> = []
+    for i in 0..at { out.push(d.layers[i].clone()) }
+    for l in copies { out.push(l.clone()) }
+    for i in at..d.layers.len() { out.push(d.layers[i].clone()) }
+    d.layers = move out
+    made
+}
+
+/// The upright box around some layers, as a layer, to share the handles that layers have.
+pub fn box_around(layers: Vec<retina.Layer>) -> Option<retina.Layer> {
+    if layers.is_empty() { return .None }
+    let (x0, y0, x1, y1) = (1000000000.0f32, 1000000000.0f32, 0.0 - 1000000000.0f32, 0.0 - 1000000000.0f32)
+    for l in layers {
+        let (s, c) = std.f32.sin_cos(l.rot)
+        let (w, h) = retina.tilted_size(l.w, l.h, s, c)
+        let (mx, my) = (l.x + l.w * 0.5, l.y + l.h * 0.5)
+        x0 = std.f32.min(x0, mx - w * 0.5)
+        y0 = std.f32.min(y0, my - h * 0.5)
+        x1 = std.f32.max(x1, mx + w * 0.5)
+        y1 = std.f32.max(y1, my + h * 0.5)
+    }
+    .Some(retina.Layer { id: 0, kind: .Rect, name: "", x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+pub fn Doc.picked(d: retina.Doc, ids: Vec<u64>) -> Vec<retina.Layer> {
+    let out: Vec<retina.Layer> = []
+    for l in d.layers { if ids.contains(l.id) { out.push(l.clone()) } }
+    out
+}
+
+/// The layer grown by `k` about a point, everything in it in proportion.
+pub fn Layer.grown(l: retina.Layer, px: f32, py: f32, k: f32) -> retina.Layer {
+    let n = l.clone()
+    n.x = px + (l.x - px) * k
+    n.y = py + (l.y - py) * k
+    n.w = l.w * k
+    n.h = l.h * k
+    n.size = l.size * k
+    n.radius = l.radius * k
+    n
+}
+
+/// The layer carried round a point by `r` radians.
+pub fn Layer.carried(l: retina.Layer, px: f32, py: f32, r: f32) -> retina.Layer {
+    let (s, c) = std.f32.sin_cos(r)
+    let dx = l.x + l.w * 0.5 - px
+    let dy = l.y + l.h * 0.5 - py
+    let n = l.clone()
+    n.x = px + dx * c - dy * s - l.w * 0.5
+    n.y = py + dx * s + dy * c - l.h * 0.5
+    n.rot = std.f32.rem_euclid(l.rot + r + 3.1415927, 6.2831855) - 3.1415927
+    n
+}
+
+/// The layer list, topmost first. The layers of `folded` groups are left out.
+pub fn Doc.rows(d: retina.Doc, folded: Vec<u64>) -> Vec<retina.Row> {
+    let out: Vec<retina.Row> = []
+    let i = d.layers.len()
+    while i > 0 {
+        let (lo, hi) = d.run(i - 1)
+        let g = d.layers[i - 1].group
+        i = lo
+        let open = g == 0 || !folded.contains(g)
+        if g != 0 { out.push(retina.Row { id: g, heading: true, group: g, lo, hi, open }) }
+        if !open { continue }
+        let k = hi
+        while k > lo {
+            k -= 1
+            out.push(retina.Row { id: d.layers[k].id, heading: false, group: g, lo: k, hi: k + 1, open: false })
+        }
+    }
+    out
+}
+
+/// Where rows dragged to `y`, in rows from the top of the list, would land. `deep` is the pointer
+/// being far enough right to mean inside a group, and `block` that a whole group is being moved.
+pub fn drop_at(rows: Vec<retina.Row>, y: f32, deep: bool, block: bool) -> retina.Drop {
+    let n = rows.len()
+    if n == 0 { return retina.Drop { at: 0, into: 0, gap: 0 } }
+    let at = std.f32.clamp(y, 0.0, n.to_f32())
+    let on = std.num.min(at.to_u64(), n - 1)
+    let part = at - on.to_f32()
+    // The middle of a heading means the group itself.
+    if !block && rows[on].heading && part > 0.25 && (part < 0.75 || !rows[on].open) && y < n.to_f32() {
+        return retina.Drop { at: rows[on].hi, into: rows[on].group, gap: on, onto: true }
+    }
+    let gap = if part < 0.5 { on } else { on + 1 }
+    // A group can't go inside another, so it goes past it.
+    if block { while gap > 0 && gap < n && rows[gap].group != 0 && !rows[gap].heading { gap += 1 } }
+    if gap == 0 { return retina.Drop { at: rows[0].hi, into: 0, gap } }
+    let up = rows[gap - 1]
+    if block { return retina.Drop { at: up.lo, into: 0, gap } }
+    if up.heading { return if up.open { retina.Drop { at: up.hi, into: up.group, gap } } else { retina.Drop { at: up.lo, into: 0, gap } } }
+    let inner = up.group != 0 && ((gap < n && !rows[gap].heading && rows[gap].group == up.group) || deep)
+    retina.Drop { at: up.lo, into: if inner { up.group } else { 0 }, gap }
+}

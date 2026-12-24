@@ -1,4 +1,4 @@
-/// The document model: an artboard and a flat, ordered list of layers. A `Doc` is a plain value,
+/// The document model: an artboard and a flat, ordered list of layers, some of them in groups. A `Doc` is a plain value,
 /// so a version in the history is just this struct as JSON.
 namespace retina
 
@@ -44,6 +44,8 @@ pub struct Layer {
     pub opacity: f32 = 1.0
     pub hidden: bool = false
     pub locked: bool = false
+    /// The group it is in, or 0.
+    pub group: u64 = 0
     pub radius: f32 = 0.0
     pub shadow: f32 = 0.0
     pub fill: retina.Fill = retina.Fill {}
@@ -55,6 +57,7 @@ pub struct Layer {
     /// Straightening: how far the photo is turned inside its frame, clockwise, in radians.
     pub tilt: f32 = 0.0
     pub adjust: retina.Adjust = retina.Adjust {}
+    pub curves: retina.Curves = retina.Curves {}
     /// Text layers.
     pub text: str = ""
     pub font: str = "Poppins SemiBold"
@@ -73,6 +76,7 @@ pub struct Doc {
     pub bg: retina.Fill
     pub layers: Vec<retina.Layer>
     pub next_id: u64 = 1
+    pub groups: Vec<retina.Group> = []
 }
 
 pub fn Doc.new(w: f32, h: f32) -> retina.Doc {
@@ -129,7 +133,7 @@ pub fn Doc.hit(d: retina.Doc, px: f32, py: f32, slop: f32) -> Option<u64> {
     let i = d.layers.len()
     while i > 0 {
         i -= 1
-        if !d.layers[i].hidden && !d.layers[i].locked && d.layers[i].contains(px, py, slop) {
+        if !d.is_hidden(i) && !d.layers[i].locked && d.layers[i].contains(px, py, slop) {
             return .Some(d.layers[i].id)
         }
     }

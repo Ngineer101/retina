@@ -1,0 +1,151 @@
+/// Tone curves drawn by hand: a few points, joined by a smooth line that never overshoots them.
+namespace retina
+
+/// A point on a curve: what goes in and what comes out, each 0 to 1.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Knot { pub x: f32, pub y: f32 }
+
+/// One curve for all the light and one per color. An empty one changes nothing.
+@derive(Eq, Show, std.Json)
+pub struct Curves {
+    pub all: Vec<retina.Knot> = []
+    pub red: Vec<retina.Knot> = []
+    pub green: Vec<retina.Knot> = []
+    pub blue: Vec<retina.Knot> = []
+}
+
+/// How close two points can be.
+const KNOT_GAP: f32 = 0.02
+const MOST_KNOTS: u64 = 12
+
+pub fn Curves.is_flat(c: retina.Curves) -> bool { c.all.is_empty() && c.red.is_empty() && c.green.is_empty() && c.blue.is_empty() }
+
+/// The points of a curve: 0 for all the light, then red, green and blue. There are always two ends.
+pub fn Curves.knots(c: retina.Curves, channel: u64) -> Vec<retina.Knot> {
+    let k = match channel { 0 => c.all.clone(), 1 => c.red.clone(), 2 => c.green.clone(), _ => c.blue.clone() }
+    if k.len() < 2 { [retina.Knot { x: 0.0, y: 0.0 }, retina.Knot { x: 1.0, y: 1.0 }] } else { k }
+}
+
+pub fn Curves.set(mut c: retina.Curves, channel: u64, k: Vec<retina.Knot>) {
+    // A straight line from corner to corner is no curve at all.
+    let keep: Vec<retina.Knot> = if k.len() == 2 && k[0] == (retina.Knot { x: 0.0, y: 0.0 }) && k[1] == (retina.Knot { x: 1.0, y: 1.0 }) { [] } else { k.clone() }
+    match channel {
+        0 => { c.all = move keep }
+        1 => { c.red = move keep }
+        2 => { c.green = move keep }
+        _ => { c.blue = move keep }
+    }
+}
+
+/// What the curve makes of 256 even steps of light. A monotone cubic (Fritsch and Carlson): between
+/// two points it stays between their heights. Flat beyond the ends.
+pub fn curve_table(k: Vec<retina.Knot>) -> Vec<f32> {
+    let n = k.len()
+    let rise: Vec<f32> = []
+    for i in 0..n - 1 { rise.push((k[i + 1].y - k[i].y) / std.f32.max(k[i + 1].x - k[i].x, 0.0001)) }
+    let lean: Vec<f32> = [rise[0]]
+    for i in 1..n - 1 {
+        let (a, b) = (rise[i - 1], rise[i])
+        // The harmonic mean, weighted by the gaps.
+        let (p, q) = (k[i].x - k[i - 1].x, k[i + 1].x - k[i].x)
+        lean.push(if a * b <= 0.0 { 0.0 } else { 3.0 * (p + q) / ((2.0 * q + p) / a + (q + 2.0 * p) / b) })
+    }
+    lean.push(rise[n - 2])
+    let out: Vec<f32> = Vec.with_capacity(256)
+    let i: u64 = 0
+    for s in 0..256u64 {
+        let x = s.to_f32() / 255.0
+        if x <= k[0].x { out.push(k[0].y); continue }
+        if x >= k[n - 1].x { out.push(k[n - 1].y); continue }
+        while x > k[i + 1].x { i += 1 }
+        let w = k[i + 1].x - k[i].x
+        let t = (x - k[i].x) / w
+        let u = 1.0 - t
+        let y = u * u * (1.0 + 2.0 * t) * k[i].y + t * t * (3.0 - 2.0 * t) * k[i + 1].y + w * t * u * (u * lean[i] - t * lean[i + 1])
+        out.push(std.f32.clamp(y, 0.0, 1.0))
+    }
+    out
+}
+
+/// The height of the curve at `x`.
+pub fn curve_at(table: Vec<f32>, x: f32) -> f32 {
+    let at = std.f32.clamp(x, 0.0, 1.0) * 255.0
+    let i = std.num.min(at.to_u64(), 254)
+    std.f32.lerp(table[i], table[i + 1], at - i.to_f32())
+}
+
+/// Adds a point on the curve at `x`, leaving its shape nearly as it was, and says which it is.
+/// `.None` when there is no room.
+pub fn knot_added(k: Vec<retina.Knot>, x: f32) -> Option<(Vec<retina.Knot>, u64)> {
+    if k.len() >= MOST_KNOTS { return .None }
+    for p in k { if std.f32.abs(p.x - x) < KNOT_GAP { return .None } }
+    if x < 0.0 || x > 1.0 { return .None }
+    let new = retina.Knot { x, y: retina.curve_at(curve_table(k), x) }
+    let out: Vec<retina.Knot> = []
+    let at = k.len()
+    for i in 0..k.len() {
+        if at == k.len() && k[i].x > x { at = i; out.push(new) }
+        out.push(k[i])
+    }
+    if at == k.len() { out.push(new) }
+    .Some((out, at))
+}
+
+/// Moves a point, which can't pass its neighbours or leave the graph.
+pub fn knot_moved(k: Vec<retina.Knot>, i: u64, x: f32, y: f32) -> Vec<retina.Knot> {
+    let lo = if i == 0 { 0.0 } else { k[i - 1].x + KNOT_GAP }
+    let hi = if i + 1 == k.len() { 1.0 } else { k[i + 1].x - KNOT_GAP }
+    let out = k.clone()
+    out[i] = retina.Knot { x: std.f32.clamp(x, lo, std.f32.max(lo, hi)), y: std.f32.clamp(y, 0.0, 1.0) }
+    out
+}
+
+/// Takes a point away. An end goes back to its corner instead.
+pub fn knot_removed(k: Vec<retina.Knot>, i: u64) -> Vec<retina.Knot> {
+    let out: Vec<retina.Knot> = []
+    for n in 0..k.len() {
+        if n != i { out.push(k[n]) }
+        else if n == 0 { out.push(retina.Knot { x: 0.0, y: 0.0 }) }
+        else if n + 1 == k.len() { out.push(retina.Knot { x: 1.0, y: 1.0 }) }
+    }
+    out
+}
+
+/// The tone curves of the adjustments with the drawn ones on top: each color's, then the one for all.
+pub fn tone_table(a: retina.Adjust, c: retina.Curves) -> Vec<u8> {
+    if c.is_flat() { return retina.tone_curves(a) }
+    let base = retina.tone_steps(a)
+    let all = curve_table(c.knots(0))
+    let out: Vec<u8> = Vec.with_capacity(768)
+    for ch in 0..3u64 {
+        let own = curve_table(c.knots(ch + 1))
+        for i in 0..256u64 { out.push((curve_at(all, curve_at(own, base[ch * 256 + i])) * 255.0 + 0.5).to_u8()) }
+    }
+    out
+}
+
+/// How a picture's light is spread: for all of it, then red, green and blue, how much falls in each
+/// of 64 steps, with the most common step at 1. `tone` is what is done to each color first.
+pub fn histogram(img: image.Image, tone: Vec<u8>) -> Vec<f32> {
+    let n = Vec.filled<f32>(256, 0.0)
+    let i: u64 = 0
+    while i + 3 < img.pixels.len() {
+        if img.pixels[i + 3] > 127 {
+            let r = tone[img.pixels[i].to_u64()].to_u64()
+            let g = tone[256 + img.pixels[i + 1].to_u64()].to_u64()
+            let b = tone[512 + img.pixels[i + 2].to_u64()].to_u64()
+            n[(r * 54 + g * 183 + b * 19) / 1024] += 1.0
+            n[64 + r / 4] += 1.0
+            n[128 + g / 4] += 1.0
+            n[192 + b / 4] += 1.0
+        }
+        i += 4
+    }
+    for ch in 0..4u64 {
+        let most: f32 = 1.0
+        // Pure black and pure white often tower over the rest and would flatten it.
+        for s in 1..63u64 { most = std.f32.max(most, n[ch * 64 + s]) }
+        for s in 0..64u64 { n[ch * 64 + s] = std.f32.min(n[ch * 64 + s] / most, 1.0) }
+    }
+    n
+}

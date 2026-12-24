@@ -2,7 +2,7 @@
 namespace retina
 
 @derive(Copy, Eq)
-pub enum Icon { Cube, Crop, Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight, Close, Check }
+pub enum Icon { Cube, Crop, Image, Text, Rect, Ellipse, Spark, Layers, History, Undo, Redo, Back, Eye, EyeOff, Up, Down, Copy, Trash, Fork, Plus, AlignLeft, AlignCenter, AlignRight, Close, Check, Folder, Open, Shut }
 
 /// Turns by itself for as long as it is shown.
 pub fn spinner(mut v: ui.View<retina.Msg>, key: str, size: f32, ink: ui.Color) {
@@ -50,6 +50,9 @@ pub fn icon(mut v: ui.View<retina.Msg>, key: str, which: retina.Icon, size: f32,
             .Plus => { poly(mut c, k, [10.0, 4.0, 10.0, 16.0], st); poly(mut c, k, [4.0, 10.0, 16.0, 10.0], st) }
             .Close => { poly(mut c, k, [5.0, 5.0, 15.0, 15.0], st); poly(mut c, k, [15.0, 5.0, 5.0, 15.0], st) }
             .Check => poly(mut c, k, [4.0, 10.5, 8.5, 15.0, 16.0, 5.5], st)
+            .Folder => poly(mut c, k, [2.8, 15.8, 2.8, 4.5, 8.0, 4.5, 9.8, 6.8, 17.2, 6.8, 17.2, 15.8, 2.8, 15.8], st)
+            .Open => poly(mut c, k, [5.0, 7.5, 10.0, 12.5, 15.0, 7.5], st)
+            .Shut => poly(mut c, k, [7.5, 5.0, 12.5, 10.0, 7.5, 15.0], st)
             .AlignLeft => rows(mut c, k, 3.5, 3.5, st)
             .AlignCenter => rows(mut c, k, 3.5, 6.0, st)
             .AlignRight => rows(mut c, k, 3.5, 8.5, st)

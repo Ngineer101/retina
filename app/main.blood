@@ -97,11 +97,12 @@ priv fn run() -> u8
         }
     }
     let open = true
+    let held: u32 = 0
     let busy = true
     while open {
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
-route(mut sh, if busy { 0 } else { 12 }, mut into, mut w, mut app, text)
+            route(mut sh, if busy { 0 } else { 12 }, mut into, mut held, mut w, mut app, text)
         }
         if !open { break }
         busy = paint.refresh(mut app, mut sh, mut w)
@@ -116,7 +117,7 @@ route(mut sh, if busy { 0 } else { 12 }, mut into, mut w, mut app, text)
 /// Handles waiting input; `false` when the window should close. The same loop as
 /// `ui.Window.poll_inputs_with`, written out because `update` uses the file system and other
 /// services, which that function's callback can't.
-priv fn route(mut sh: ui.Window, wait_ms: u64, mut ev: [ui.engine.HostEvent], mut w: ui.Scene<retina.Msg>, mut app: retina.App, text: ui.OutlineText) -> bool
+priv fn route(mut sh: ui.Window, wait_ms: u64, mut ev: [ui.engine.HostEvent], mut held: u32, mut w: ui.Scene<retina.Msg>, mut app: retina.App, text: ui.OutlineText) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost } {
     if w.quit { return false }
     let n = sh.poll_window(wait_ms, mut ev, mut w, text)
@@ -126,6 +127,14 @@ priv fn route(mut sh: ui.Window, wait_ms: u64, mut ev: [ui.engine.HostEvent], mu
         if now >= due { ev[0] = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: now }; n = 1 }
     }
     for i in 0..n {
+        // macOS says which modifier keys are down with every press but not as the pointer moves, so
+        // that is remembered: holding Shift in the middle of a drag has to count.
+        match ev[i].kind {
+            ui.engine.EV_MODS | ui.engine.EV_DOWN => { held = ev[i].mods & 15 }
+            ui.engine.EV_BLUR => { held = 0 }
+            ui.engine.EV_MOVE => { ev[i].mods = ev[i].mods | held }
+            _ => {}
+        }
         let (drv, pump) = ui.engine.RouteDriver.begin_step(mut sh, ev[i], mut w)
         loop {
             match move pump {
@@ -190,7 +199,7 @@ fn Painter.refresh(mut p: retina.Painter, mut a: retina.App, mut sh: ui.Window, 
     let dpr = std.f32.max(sh.pixel_size().w.to_f32() / a.vw, 1.0)
     let now = std.sys.Clock.now()
     if !(p.cam == a.cam) { p.moved_ns = now }
-    let moving = !(a.grab is .None) || now - p.moved_ns < 120000000
+    let moving = !(a.grab is .None) || a.bend is .Some(_) || now - p.moved_ns < 120000000
     if a.editing() {
         // Only the percentage shows between pictures, so the window is redrawn when that changes.
         let shown = (a.tracer.share() * 100.0).to_u64()

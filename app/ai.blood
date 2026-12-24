@@ -147,7 +147,7 @@ pub fn App.retry_ai(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.s
     if o.design != a.repo.dir { return }
     if o.ok() { a.show_version(o.before, mut c) }
     a.prompt = o.prompt.clone()
-    a.sel = if a.doc.index_of(o.layer) is .Some(_) { o.layer } else { 0 }
+    a.choose(if a.doc.index_of(o.layer) is .Some(_) { o.layer } else { 0 })
     a.ask_ai(mut c)
 }
 
@@ -278,7 +278,7 @@ pub fn App.land_ai(mut a: retina.App, id: u64, mut c: ui.Cmds<retina.Msg>) needs
                     for p in move pics { if a.assets.picture(p.hash) is .None { a.assets.pictures.push(move p) } }
                     if job.split && !a.layers { a.layers = true; a.refit() }
                     if a.caret is .None {
-                        a.sel = if a.doc.index_of(job.layer) is .Some(_) { job.layer } else { a.doc.layers[a.doc.layers.len() - 1].id }
+                        a.choose(if a.doc.index_of(job.layer) is .Some(_) { job.layer } else { a.doc.layers[a.doc.layers.len() - 1].id })
                     }
                     a.commit(done, mut c)
                     retina.refresh_palette(mut a)

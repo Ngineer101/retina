@@ -1,0 +1,498 @@
+/// Choosing layers and changing several at once. `sel` is a single layer; `picked` holds a group or
+/// several layers instead, and then `sel` is 0.
+namespace retina
+
+pub fn App.choose(mut a: retina.App, id: u64) {
+    a.sel = id
+    a.picked = []
+}
+
+pub fn App.pick(mut a: retina.App, ids: Vec<u64>) {
+    a.reframing = false
+    a.choose(if ids.len() == 1 { ids[0] } else { 0 })
+    if ids.len() > 1 { a.picked = ids.clone() }
+}
+
+pub fn App.pick_group(mut a: retina.App, group: u64) {
+    let ids = a.doc.members(group)
+    a.reframing = false
+    a.sel = 0
+    a.picked = ids
+}
+
+/// Every chosen layer.
+pub fn App.chosen(a: retina.App) -> Vec<u64> {
+    if a.sel != 0 { return [a.sel] }
+    a.picked.clone()
+}
+
+/// The group that is chosen as a whole.
+pub fn App.chosen_group(a: retina.App) -> Option<u64> {
+    match a.doc.whole_group(a.picked) { .Some(g) => a.doc.group_at(g), .None => .None }
+}
+
+/// What to call the chosen layers.
+pub fn App.chosen_name(a: retina.App) -> str {
+    if a.current() is .Some(i) { return a.doc.layers[i].name.clone() }
+    if a.chosen_group() is .Some(g) { return a.doc.groups[g].name.clone() }
+    "${a.picked.len()} layers"
+}
+
+/// Drops from the choice what is no longer in the document.
+pub fn App.keep_chosen(mut a: retina.App) {
+    if a.doc.index_of(a.sel) is .None { a.sel = 0 }
+    if a.picked.is_empty() { return }
+    let left: Vec<u64> = []
+    for id in a.picked { if a.doc.index_of(id) is .Some(_) { left.push(id) } }
+    if left.len() != a.picked.len() { a.pick(left) }
+}
+
+/// Whether the single chosen layer is in this group, so its neighbours can be reached directly.
+priv fn within(a: retina.App, group: u64) -> bool {
+    match a.current() { .Some(i) => group != 0 && a.doc.layers[i].group == group, .None => false }
+}
+
+/// What a press on a layer takes hold of: its group, unless that is being worked in.
+priv fn unit(a: retina.App, id: u64) -> Vec<u64> {
+    let .Some(i) = a.doc.index_of(id) else { return [] }
+    let g = a.doc.layers[i].group
+    if g == 0 || within(a, g) { [id] } else { a.doc.members(g) }
+}
+
+/// The box to outline for a layer under the pointer.
+pub fn App.hover_box(a: retina.App) -> Option<retina.Layer> {
+    if a.hover == 0 || a.hover == a.sel || a.picked.contains(a.hover) { return .None }
+    let .Some(i) = a.doc.index_of(a.hover) else { return .None }
+    let ids = unit(a, a.hover)
+    if ids.len() == 1 { .Some(a.doc.layers[i].clone()) } else { retina.box_around(a.doc.picked(ids)) }
+}
+
+/// A picture filling the page.
+pub fn is_backdrop(d: retina.Doc, l: retina.Layer) -> bool { l.x <= 0.0 && l.y <= 0.0 && l.x + l.w >= d.w && l.y + l.h >= d.h }
+
+/// Adds what is at `id` to the choice, or takes it out.
+priv fn toggle(mut a: retina.App, ids: Vec<u64>) {
+    let set = a.chosen()
+    let all = true
+    for id in ids { if !set.contains(id) { all = false } }
+    if all { set.retain { x => !ids.contains(x) } } else { for id in ids { if !set.contains(id) { set.push(id) } } }
+    a.pick(set)
+}
+
+priv fn hold(mut a: retina.App, move grab: retina.Grab) {
+    let ids = a.chosen()
+    a.befores = a.doc.picked(ids)
+    a.grab = grab
+    a.turned = 0.0
+}
+
+/// Takes hold of a handle of the box around several layers.
+pub fn App.press_frame(mut a: retina.App, x: f32, y: f32) -> bool {
+    if a.picked.is_empty() { return false }
+    let .Some(f) = retina.box_around(a.doc.picked(a.picked)) else { return false }
+    let (tx, ty) = retina.handle_at(f, a.cam, 0.0, 2.0)
+    if near(x, y, tx, ty) {
+        let (mx, my) = retina.handle_at(f, a.cam, 0.0, 0.0)
+        hold(mut a, .TurnAll { from: std.f32.atan2(y - my, x - mx) })
+        return true
+    }
+    for h in 0..4u64 {
+        let (hx, hy) = retina.HANDLES[h]
+        let (qx, qy) = retina.handle_at(f, a.cam, hx, hy)
+        if near(x, y, qx, qy) { hold(mut a, .ScaleAll { hx, hy }); return true }
+    }
+    false
+}
+
+/// A press on a layer that has to do with groups or several layers. `false` leaves it to the
+/// ordinary press on one layer.
+pub fn App.press_many(mut a: retina.App, id: u64, px: f32, py: f32, clicks: u32, shift: bool) -> bool {
+    let .Some(i) = a.doc.index_of(id) else { return false }
+    let g = a.doc.layers[i].group
+    a.tap = 0
+    if shift {
+        a.tap = id
+        // Dragging from the background draws a box around things; dragging anything else moves it.
+        if is_backdrop(a.doc, a.doc.layers[i]) { a.begin_marquee(px, py); return true }
+        if !a.chosen().contains(id) {
+            a.tap = 0
+            let ids = unit(a, id)
+            toggle(mut a, ids)
+        }
+        a.tap_adds = true
+        hold(mut a, .MoveAll { x: px, y: py })
+        return true
+    }
+    a.tap_adds = false
+    if g != 0 && !within(a, g) {
+        // Double-clicking goes into the group.
+        if clicks >= 2 { a.pick([id]); a.grab = .None; return true }
+        if a.picked.contains(id) { a.tap = id } else {
+            a.pick_group(g)
+            let back = false
+            for l in a.doc.picked(a.picked) { if is_backdrop(a.doc, l) { back = true } }
+            if back { return true }
+        }
+        hold(mut a, .MoveAll { x: px, y: py })
+        return true
+    }
+    if a.picked.contains(id) {
+        a.tap = id
+        hold(mut a, .MoveAll { x: px, y: py })
+        return true
+    }
+    false
+}
+
+pub fn App.begin_marquee(mut a: retina.App, px: f32, py: f32) {
+    a.base = a.chosen()
+    a.grab = .Marquee { x: px, y: py, x2: px, y2: py }
+}
+
+/// Drags several layers, or the box that chooses them.
+pub fn App.drag_many(mut a: retina.App, px: f32, py: f32, shift: bool) {
+    match a.grab {
+        .MoveAll { x: fx, y: fy } => {
+            let dx = px - fx
+            let dy = py - fy
+            // A click that wobbles is still a click.
+            if a.tap != 0 && std.f32.max(std.f32.abs(dx), std.f32.abs(dy)) * a.cam.scale < 4.0 { return }
+            a.tap = 0
+            if shift { if std.f32.abs(dx) > std.f32.abs(dy) { dy = 0.0 } else { dx = 0.0 } }
+            let .Some(f) = retina.box_around(a.befores) else { return }
+            let ids = a.chosen()
+            let (nx, ny) = snap_box(mut a, ids, f, dx, dy)
+            for b in a.befores {
+                if a.doc.index_of(b.id) is .Some(i) {
+                    a.doc.layers[i].x = b.x + nx - f.x
+                    a.doc.layers[i].y = b.y + ny - f.y
+                }
+            }
+        }
+        .ScaleAll { hx, hy } => {
+            let .Some(f) = retina.box_around(a.befores) else { return }
+            // The opposite corner stays put.
+            let ox = f.x + f.w * 0.5 * (1.0 - hx)
+            let oy = f.y + f.h * 0.5 * (1.0 - hy)
+            let k = std.f32.max(std.f32.max(hx * (px - ox) / f.w, hy * (py - oy) / f.h), 8.0 / std.f32.max(f.w, f.h))
+            for b in a.befores {
+                if a.doc.index_of(b.id) is .Some(i) {
+                    a.doc.layers[i] = b.grown(ox, oy, k)
+                    retina.settle_text(mut a.doc.layers[i], a.assets)
+                }
+            }
+        }
+        .TurnAll { from } => {
+            let .Some(f) = retina.box_around(a.befores) else { return }
+            let mx = f.x + f.w * 0.5
+            let my = f.y + f.h * 0.5
+            let r = around(std.f32.atan2(py - my, px - mx) - from)
+            let step: f32 = if shift { 0.2617994 } else { 1.5707964 }
+            let square = std.f32.round(r / step) * step
+            if shift || std.f32.abs(r - square) < 0.05 { r = square }
+            a.turned = r
+            for b in a.befores { if a.doc.index_of(b.id) is .Some(i) { a.doc.layers[i] = b.carried(mx, my, r) } }
+        }
+        .Marquee { x, y, .. } => {
+            a.grab = .Marquee { x, y, x2: px, y2: py }
+            if std.f32.max(std.f32.abs(px - x), std.f32.abs(py - y)) * a.cam.scale < 4.0 { return }
+            a.tap = 0
+            let (x0, x1) = (std.f32.min(x, px), std.f32.max(x, px))
+            let (y0, y1) = (std.f32.min(y, py), std.f32.max(y, py))
+            let set = a.base.clone()
+            for i in 0..a.doc.layers.len() {
+                let l = a.doc.layers[i]
+                if a.doc.is_hidden(i) || l.locked { continue }
+                let .Some(b) = retina.box_around([l.clone()]) else { continue }
+                let inside = b.x >= x0 && b.y >= y0 && b.x + b.w <= x1 && b.y + b.h <= y1
+                // A background is behind everything, so only a box around all of it means it.
+                let hit = inside || (!is_backdrop(a.doc, l) && b.x < x1 && b.y < y1 && b.x + b.w > x0 && b.y + b.h > y0)
+                if !hit { continue }
+                let ids: Vec<u64> = if l.group == 0 { [l.id] } else { a.doc.members(l.group) }
+                for id in ids { if !set.contains(id) { set.push(id) } }
+            }
+            a.pick(set)
+        }
+        _ => {}
+    }
+}
+
+/// Where a box moved by `dx`, `dy` comes to rest against the page and the layers not in `ids`.
+/// Shows the lines it rests on.
+pub fn snap_box(mut a: retina.App, ids: Vec<u64>, f: retina.Layer, dx: f32, dy: f32) -> (f32, f32) {
+    let xs: Vec<f32> = [0.0, a.doc.w * 0.5, a.doc.w]
+    let ys: Vec<f32> = [0.0, a.doc.h * 0.5, a.doc.h]
+    for i in 0..a.doc.layers.len() {
+        let o = a.doc.layers[i]
+        if ids.contains(o.id) || a.doc.is_hidden(i) || o.rot != 0.0 { continue }
+        for k in [0.0f32, 0.5, 1.0] { xs.push(o.x + o.w * k); ys.push(o.y + o.h * k) }
+    }
+    let reach = 5.0 / a.cam.scale
+    let (nx, gx) = snap(f.x + dx, f.w, xs, reach)
+    let (ny, gy) = snap(f.y + dy, f.h, ys, reach)
+    a.guide_x = gx
+    a.guide_y = gy
+    (nx, ny)
+}
+
+/// Lets go after `drag_many`.
+pub fn App.release_many(mut a: retina.App, grab: retina.Grab, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let tap = a.tap
+    a.tap = 0
+    let was = a.befores.clone()
+    a.befores = []
+    if tap != 0 {
+        let ids = unit(a, tap)
+        if a.tap_adds || grab is .Marquee { .. } { toggle(mut a, ids) }
+        else if a.chosen_group() is .None { if ids.len() == 1 { a.choose(tap) } else { a.pick(ids) } }
+        return
+    }
+    if grab is .Marquee { .. } || was.is_empty() || was == a.doc.picked(a.chosen()) { return }
+    let name = a.chosen_name()
+    a.commit(match grab { .ScaleAll { .. } => "Resized $name", .TurnAll { .. } => "Turned $name", _ => "Moved $name" }, mut c)
+}
+
+/// The outlines of several chosen layers, their box and its handles.
+pub fn many_marks(a: retina.App, mut c: ui.canvas.Ctx) {
+    if !a.picked.is_empty() {
+        let turning = a.grab is .TurnAll { .. }
+        let around: Option<retina.Layer> = retina.box_around(if turning { a.befores.clone() } else { a.doc.picked(a.picked) })
+        let thin = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(BLUE, 0.55) }
+        // Past a few dozen, the outlines would only be noise.
+        if a.picked.len() <= 40 { for l in a.doc.picked(a.picked) { outline(l, a.cam, mut c, thin) } }
+        if around is .Some(f) {
+            if turning { f.rot = a.turned }
+            outline(f, a.cam, mut c, ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) })
+            if a.grab is .None || a.grab is .Pan { .. } {
+                for h in 0..4u64 { let (hx, hy) = retina.HANDLES[h]; knob_dot(a.cam, f, mut c, hx, hy) }
+                let (bx, by) = retina.handle_at(f, a.cam, 0.0, 1.0)
+                let (tx, ty) = retina.handle_at(f, a.cam, 0.0, 2.0)
+                c.line(ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(tx, ty), ui.canvas.StrokeStyle { width: 1.0, ink: ink(BLUE) })
+                knob_dot(a.cam, f, mut c, 0.0, 2.0)
+            }
+        }
+    }
+    if a.grab is .Marquee { x, y, x2, y2 } {
+        let f = retina.Layer { id: 0, kind: .Rect, name: "", x: std.f32.min(x, x2), y: std.f32.min(y, y2), w: std.f32.abs(x2 - x), h: std.f32.abs(y2 - y) }
+        let p = spot(f, a.cam, 0.0 - f.w * 0.5, 0.0 - f.h * 0.5)
+        let q = spot(f, a.cam, f.w * 0.5, f.h * 0.5)
+        let tint = ui.Color.from_rgb(BLUE, 0.12)
+        c.tri_solid(p, ui.canvas.Pt.new(q.x, p.y), q, tint, 0)
+        c.tri_solid(p, q, ui.canvas.Pt.new(p.x, q.y), tint, 0)
+        outline(f, a.cam, mut c, ui.canvas.StrokeStyle { width: 1.0, ink: ink(BLUE) })
+    }
+}
+
+pub fn App.group_chosen(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let ids = a.chosen()
+    if a.chosen_group() is .Some(_) { return }
+    if ids.len() < 2 { a.say("Select two or more layers to group. Shift-click to add to a selection.", mut c); return }
+    let g = a.doc.group(ids)
+    a.pick_group(g)
+    a.commit("Grouped ${ids.len()} layers", mut c)
+}
+
+/// Takes apart every group that is chosen, or the one the chosen layer is in.
+pub fn App.ungroup_chosen(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let ids = a.chosen()
+    let groups: Vec<u64> = []
+    for l in a.doc.picked(ids) { if l.group != 0 && !groups.contains(l.group) { groups.push(l.group) } }
+    if groups.is_empty() { return }
+    let name = if groups.len() == 1 && a.doc.group_at(groups[0]) is .Some(g) { a.doc.groups[g].name.clone() } else { "${groups.len()} groups" }
+    for g in groups { a.doc.ungroup(g) }
+    a.pick(ids)
+    a.commit("Ungrouped $name", mut c)
+}
+
+// The layer list.
+
+/// How far apart its rows are.
+pub const ROW: f32 = 35.0
+
+/// Rows being dragged in the layer list.
+pub struct Carry {
+    /// The row pressed, and where in it.
+    pub row: u64
+    pub y: f32
+    pub ids: Vec<u64>
+    pub block: bool
+    /// Pressed on something chosen already: choose only it if nothing is dragged.
+    pub tap: bool = false
+    pub to: Option<retina.Drop> = .None
+}
+
+priv fn row_ids(a: retina.App, r: retina.Row) -> Vec<u64> { if r.heading { a.doc.members(r.group) } else { [r.id] } }
+
+pub fn App.row_down(mut a: retina.App, id: u64, y: f32, shift: bool, more: bool) {
+    let rows = a.doc.rows(a.folded)
+    let at: u64 = 0
+    let from: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].id == id { at = i }
+        if rows[i].id == a.anchor { from = .Some(i) }
+    }
+    if at >= rows.len() || rows[at].id != id { return }
+    let ids = row_ids(a, rows[at])
+    let tap = false
+    if shift && !a.chosen().is_empty() && from is .Some(f) {
+        let set: Vec<u64> = []
+        for i in std.num.min(f, at)..std.num.max(f, at) + 1 { for k in row_ids(a, rows[i]) { if !set.contains(k) { set.push(k) } } }
+        a.pick(set)
+    } else if shift || more {
+        toggle(mut a, ids)
+        a.anchor = id
+    } else {
+        let set = a.chosen()
+        tap = set.len() > ids.len()
+        for k in ids { if !set.contains(k) { tap = false } }
+        if !tap { a.choose_row(rows[at]) }
+        a.anchor = id
+    }
+    let held = a.chosen()
+    let block = false
+    if a.sel == 0 { for g in a.doc.groups { let all = true; for m in a.doc.members(g.id) { if !held.contains(m) { all = false } }; if all { block = true } } }
+    a.carry = if held.is_empty() { .None } else { .Some(retina.Carry { row: id, y, ids: held, block, tap }) }
+}
+
+priv fn App.choose_row(mut a: retina.App, r: retina.Row) { if r.heading { a.pick_group(r.group) } else { a.pick([r.id]) } }
+
+pub fn App.row_drag(mut a: retina.App, x: f32, y: f32) {
+    let .Some(k) = a.carry.clone() else { return }
+    if k.to is .None && std.f32.abs(y - k.y) < 5.0 { return }
+    let rows = a.doc.rows(a.folded)
+    let to: Option<retina.Drop> = .None
+    for i in 0..rows.len() { if rows[i].id == k.row { to = .Some(retina.drop_at(rows, i.to_f32() + y / ROW, x > 34.0, k.block)) } }
+    k.to = to
+    a.carry = .Some(move k)
+}
+
+pub fn App.row_up(mut a: retina.App, keep: bool, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(k) = a.carry else { return }
+    let (row, ids, block, tap, to) = (k.row, k.ids.clone(), k.block, k.tap, k.to)
+    a.carry = .None
+    if !keep { return }
+    let .Some(d) = to else {
+        if tap { for r in a.doc.rows(a.folded) { if r.id == row { a.choose_row(r) } } }
+        return
+    }
+    let before = a.doc.clone()
+    a.doc.place(ids, d.at, d.into)
+    // The last layer of a group can leave it too.
+    if !block {
+        for i in 0..a.doc.layers.len() { if ids.contains(a.doc.layers[i].id) { a.doc.layers[i].group = d.into } }
+        a.doc.tidy()
+    }
+    if a.doc == before { return }
+    let name = a.chosen_name()
+    let what = "Moved $name"
+    if a.doc.group_at(d.into) is .Some(g) { what = "Moved $name in ${a.doc.groups[g].name}" }
+    a.commit(what, mut c)
+}
+
+pub fn layer_list(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let rows = a.doc.rows(a.folded)
+    let whole: u64 = match a.chosen_group() { .Some(g) => a.doc.groups[g].id, .None => 0 }
+    v.col("layers-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 70.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let s = card(mut v, 6.0, 16.0)
+        v.col("layers", ui.Box { style: s, w: fixed(236.0), h: .Hug }) { mut v =>
+            if rows.is_empty() {
+                let q = v.style(ui.Style { pad: ui.Insets.all(10.0), color: .Some(ink(SOFT)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+                v.text("empty", "Nothing on the page yet", q)
+                return
+            }
+            let tall = rows.len().to_f32() * ROW
+            // Clear of the tools and the history below.
+            let room = v.vh - 70.0 - (if a.history { 166.0 } else { 30.0 })
+            v.scroll("scroll", ui.Box { w: .Fill, h: .Hug, max_h: std.f32.max(room, ROW * 3.0) }) { mut v =>
+                v.stack("rows", ui.Box { w: .Fill, h: fixed(tall) }) { mut v =>
+                    v.col("list", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+                        for r in rows { layer_row(a, r, whole, mut v) }
+                    }
+                    if a.carry is .Some(k) && k.to is .Some(d) {
+                        v.canvas("drop", ui.Size { w: 224.0, h: tall }) { mut c, _t =>
+                            let st = ui.canvas.StrokeStyle { width: 2.0, ink: ink(BLUE), caps: 1 }
+                            let y = d.gap.to_f32() * ROW
+                            if d.onto {
+                                poly_box(mut c, 1.0, y + 1.0, 223.0, y + ROW - 2.0, st)
+                            } else {
+                                let left: f32 = if d.into != 0 { 30.0 } else { 4.0 }
+                                let at = std.f32.clamp(y - 0.5, 1.5, tall - 1.5)
+                                c.line(ui.canvas.Pt.new(left, at), ui.canvas.Pt.new(220.0, at), st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        solid(mut v)
+    }
+}
+
+priv fn poly_box(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
+    c.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
+    c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
+}
+
+priv fn layer_row(a: retina.App, r: retina.Row, whole: u64, mut v: ui.View<retina.Msg>) {
+    let on = if r.heading { r.group == whole } else { r.id == a.sel || (whole == 0 && a.picked.contains(r.id)) }
+    let held = a.carry is .Some(k) && k.to is .Some(_) && (if r.heading { k.block && k.ids.contains(a.doc.layers[r.lo].id) } else { k.ids.contains(r.id) })
+    let (name, hidden, dim) = if r.heading {
+        match a.doc.group_at(r.group) { .Some(g) => (a.doc.groups[g].name.clone(), a.doc.groups[g].hidden, a.doc.groups[g].hidden), .None => ("", false, false) }
+    } else { (a.doc.layers[r.lo].name.clone(), a.doc.layers[r.lo].hidden, a.doc.is_hidden(r.lo)) }
+    let left: f32 = if r.heading { 4.0 } else if r.group != 0 { 32.0 } else { 10.0 }
+    // The layers of a chosen group are marked with it, more quietly.
+    let part = !r.heading && r.group != 0 && r.group == whole
+    let tint = ui.Color.from_rgb(BLUE, if on { 0.07 } else { 0.03 })
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets { left, top: 3.0, right: 4.0, bottom: 3.0 }, bg: if on || part { .Some(tint) } else { .None }, hover_bg: .Some(if on || part { tint } else { wash(0.05) }), opacity: if held { 0.35 } else { 1.0 } })
+    v.row_ix(r.id, ui.Box { style: s, w: .Fill, h: fixed(ROW - 1.0), align: .Center, gap: if r.heading { 3.0 } else { 9.0 } }) { mut v =>
+        v.on_click(.Select(r.id))
+        v.describe(0, name)
+        if r.heading {
+            tool(mut v, "fold", if r.open { "Fold" } else { "Unfold" }, if r.open { .Open } else { .Shut }, 20.0, false, true, .Fold(r.group))
+            icon(mut v, "kind", .Folder, 15.0, ink(if on { BLUE } else { SOFT }))
+            v.spacer("gap", fixed(3.0), fixed(1.0))
+        } else {
+            let l = a.doc.layers[r.lo]
+            let which: retina.Icon = match l.kind { .Image => if l.solid is .Some(_) { .Cube } else { .Image }, .Text => .Text, .Rect => .Rect, .Ellipse => .Ellipse }
+            icon(mut v, "kind", which, 15.0, ink(if on { BLUE } else { SOFT }))
+        }
+        let t = v.style(ui.Style { font: ui.Font.sized(12.5, if r.heading { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(ink(if on { BLUE } else { INK })), opacity: if dim { 0.4 } else { 1.0 } })
+        v.text_box("name", name, .Fill, fixed(17.0), t)
+        if on || hidden { tool(mut v, "eye", if hidden { "Show" } else { "Hide" }, if hidden { .EyeOff } else { .Eye }, 24.0, false, true, .ToggleHidden(r.id)) }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(.RowDown { id: r.id, y: e.y, shift: e.mods.shift, more: e.mods.cmd || e.mods.ctrl }) } else { .Take }
+            .Move => if a.carry is .Some(_) { .Send(.RowDrag { x: e.x, y: e.y }) } else { .Take }
+            .Up { .. } => .Send(.RowUp(true))
+            .Cancel => .Send(.RowUp(false))
+            _ => .Pass
+        }
+    }
+}
+
+/// What can be done with several layers, or with a group.
+pub fn many_controls(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let group = a.chosen_group()
+    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+        if group is .Some(g) {
+            let f = v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0), radius: 7.0, bg: .Some(ink(PANEL)), hover_bg: .Some(wash(0.05)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink(INK)) })
+            v.field("group-name", "Group name", a.doc.groups[g].name, ui.FieldSpec { w: .Fill, h: fixed(26.0), style: f }) { move t => .GroupName(t) }
+        } else {
+            let n = type_of(mut v, 13.0, true, INK)
+            v.text_box("name", a.chosen_name(), .Fill, fixed(18.0), n)
+        }
+        tool(mut v, "copy", "Duplicate", .Copy, 26.0, false, true, .Duplicate)
+        tool(mut v, "trash", "Delete", .Trash, 26.0, false, true, .Delete)
+    }
+    if group is .Some(g) {
+        scrub(mut v, retina.Layer { id: 0, kind: .Rect, name: "", opacity: a.doc.groups[g].opacity }, .Opacity, 0.0, 1.0)
+        choice(mut v, "ungroup", "Ungroup", false, .Fill, .Ungroup)
+        let q = type_of(mut v, 11.5, false, SOFT)
+        v.text_box("note", "Double-click a layer to edit it inside the group", .Fill, .Hug, q)
+    } else {
+        choice(mut v, "group", "Group", true, .Fill, .Group)
+    }
+}

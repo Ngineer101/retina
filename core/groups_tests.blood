@@ -1,0 +1,164 @@
+namespace retina
+
+/// Layers a, b, c, d from the bottom, ids 1 to 4, each 10 by 10 and 20 apart.
+priv fn stack4() -> retina.Doc {
+    let d = retina.Doc.new(100.0, 100.0)
+    for i in 0..4u64 { let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "abcd"[i..i + 1].clone(), x: i.to_f32() * 20.0, w: 10.0, h: 10.0, fill: retina.Fill { a: 0xff0000 } }) }
+    d
+}
+
+priv fn order(d: retina.Doc) -> str {
+    let out = ""
+    let last: u64 = 0
+    for l in d.layers {
+        if l.group != last { out = if last == 0 { "$out(" } else if l.group == 0 { "$out)" } else { "$out)(" } }
+        last = l.group
+        out = "$out${l.name}"
+    }
+    if last != 0 { "$out)" } else { out }
+}
+
+test "grouping gathers layers where the topmost is, and ungrouping leaves them there" {
+    let d = stack4()
+    let g = d.group([1, 3])
+    assert order(d) == "b(ac)d" && d.groups[0].name == "Group 1" && d.whole_group([3, 1]) == .Some(g)
+    assert d.whole_group([1]) is .None && d.whole_group([1, 3, 4]) is .None
+    // Taking in a whole group makes one group of them all.
+    let _ = d.group([1, 3, 4])
+    assert order(d) == "b(acd)" && d.groups.len() == 1
+    // Some of a group's layers come out above it, not into the middle of it.
+    let _ = d.group([1, 2])
+    assert order(d) == "(cd)(ba)" || order(d) == "(ba)(cd)"
+    d.ungroup(d.layers[0].group)
+    d.ungroup(d.layers[3].group)
+    assert d.groups.is_empty() && !order(d).contains("(")
+}
+
+test "layers keep a group's look when they leave it" {
+    let d = stack4()
+    let g = d.group([1, 2])
+    d.groups[0].opacity = 0.5
+    d.layers[0].opacity = 0.5
+    d.groups[0].hidden = true
+    assert d.is_hidden(0) && !d.is_hidden(2)
+    d.ungroup(g)
+    assert d.layers[0].opacity == 0.25 && d.layers[1].opacity == 0.5 && d.layers[0].hidden
+}
+
+test "raising and lowering treat a group as one, and its layers stay inside" {
+    let d = stack4()
+    let _ = d.group([2, 3])
+    assert order(d) == "a(bc)d"
+    assert d.step([1], true) && order(d) == "(bc)ad"
+    assert d.step([2, 3], true) && order(d) == "a(bc)d"
+    assert d.step([2], true) && order(d) == "a(cb)d"
+    assert !d.step([2], true)
+    assert d.step([2, 3], true) && order(d) == "ad(cb)"
+    assert !d.step([2, 3], true)
+    // Several at once keep their order, and stop together at the end.
+    let e = stack4()
+    assert e.step([1, 2], true) && order(e) == "cabd"
+    assert e.step([1, 2], true) && order(e) == "cdab" && !e.step([1, 2], true)
+    assert e.step([1, 2], false) && order(e) == "cabd"
+}
+
+test "a copy lands just above, and a copied group is a group of its own" {
+    let d = stack4()
+    let g = d.group([2, 3])
+    let made = d.duplicate([2, 3], 5.0)
+    assert order(d) == "a(bc)(bc)d" && d.groups.len() == 2
+    let .Some(h) = d.whole_group(made) else { assert false; return }
+    assert h != g && d.layers[3].x == d.layers[1].x + 5.0
+    let _ = d.duplicate([2], 0.0)
+    assert order(d) == "a(bbc)(bc)d"
+    let _ = d.duplicate([1], 0.0)
+    assert order(d) == "aa(bbc)(bc)d"
+}
+
+test "dropping rows puts layers in and out of groups" {
+    let d = stack4()
+    let g = d.group([2, 3])
+    // d, Group, c, b, a
+    let rows = d.rows([])
+    assert rows.len() == 5 && rows[1].heading && rows[2].id == 3 && rows[4].id == 1
+    assert d.rows([g]).len() == 3
+    // Onto the heading, between its layers, under the last one to the right, and to the left of that.
+    assert retina.drop_at(rows, 1.5, false, false) == retina.Drop { at: 3, into: g, gap: 1, onto: true }
+    assert retina.drop_at(rows, 3.1, false, false) == retina.Drop { at: 2, into: g, gap: 3 }
+    assert retina.drop_at(rows, 4.1, true, false) == retina.Drop { at: 1, into: g, gap: 4 }
+    assert retina.drop_at(rows, 4.1, false, false) == retina.Drop { at: 1, into: 0, gap: 4 }
+    // A group never goes inside a group.
+    for k in 0..60u64 { assert retina.drop_at(rows, k.to_f32() * 0.1 - 0.5, true, true).into == 0 }
+    let e = d.clone()
+    e.place([4], 2, g)
+    assert order(e) == "a(bdc)"
+    e.place([2], 4, 0)
+    assert order(e) == "a(dc)b"
+    d.place([2, 3], 0, 0)
+    assert order(d) == "(bc)ad" && d.groups.len() == 1
+    d.place([2, 3], 4, 0)
+    assert order(d) == "ad(bc)"
+}
+
+test "every drop leaves each group in one piece" {
+    let d = stack4()
+    let _ = d.group([1, 2])
+    let _ = d.group([3, 4])
+    for shut in [0u64, d.groups[0].id, d.groups[1].id] {
+        let folded: Vec<u64> = [shut]
+        let rows = d.rows(folded)
+        for r in rows {
+            let ids: Vec<u64> = if r.heading { d.members(r.group) } else { [r.id] }
+            for k in 0..70u64 {
+                for deep in [false, true] {
+                    let to = retina.drop_at(rows, k.to_f32() * 0.1, deep, r.heading)
+                    let e = d.clone()
+                    e.place(ids, to.at, to.into)
+                    assert e.layers.len() == 4
+                    for i in 0..4u64 {
+                        let (lo, hi) = e.run(i)
+                        assert e.layers[i].group == 0 || hi - lo == e.members(e.layers[i].group).len()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a group grows and turns as one" {
+    let d = stack4()
+    let all = d.picked([1, 4])
+    let .Some(f) = retina.box_around(all) else { assert false; return }
+    assert f.x == 0.0 && f.w == 70.0 && f.h == 10.0
+    let big = all[1].grown(0.0, 0.0, 2.0)
+    assert big.x == 120.0 && big.w == 20.0
+    let round = all[1].carried(35.0, 5.0, 3.1415927)
+    assert std.f32.abs(round.x - 0.0) < 0.001 && std.f32.abs(round.y - 0.0) < 0.001
+}
+
+test "a faded group fades as one picture" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = retina.Doc.new(30.0, 10.0)
+        let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "a", w: 20.0, h: 10.0, fill: retina.Fill { a: 0x000000 } })
+        let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "b", x: 10.0, w: 20.0, h: 10.0, fill: retina.Fill { a: 0xff0000 } })
+        let _ = d.group([1, 2])
+        d.groups[0].opacity = 0.5
+        let none = retina.Assets { faces: [], pictures: [] }
+        let cam = retina.Camera { scale: 1.0, ox: 0.0, oy: 0.0 }
+        let img = retina.render_page(d, none, 1.0)
+        // Where they overlap the black doesn't show through the red.
+        assert img.pixels[5 * 4] == 128 && img.pixels[15 * 4] == 255 && img.pixels[15 * 4 + 1] == 128
+        let old = d.clone()
+        d.groups[0].hidden = true
+        assert retina.changed(old, d, cam) == .Some(retina.layer_clip(d.layers[0], cam).join(retina.layer_clip(d.layers[1], cam)))
+        assert retina.render_page(d, none, 1.0).pixels[15 * 4 + 1] == 255
+        assert d.hit(15.0, 5.0, 0.0) is .None
+    }
+}
+
+test "designs saved before groups and curves still open" {
+    let json = std.json.encode(stack4())
+    let old = json.replace("\"group\":0,", "").replace(",\"groups\":[]", "").replace("\"curves\":{\"all\":[],\"red\":[],\"green\":[],\"blue\":[]},", "")
+    assert !old.contains("group") && !old.contains("curves")
+    try { assert std.json.decode<retina.Doc>(old)? == stack4() } catch { _ => { assert false } }
+}

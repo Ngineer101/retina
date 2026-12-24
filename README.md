@@ -61,6 +61,9 @@ Add PNG, JPEG, HEIC, WebP, GIF and BMP images. HEIC photos, as iPhones take them
 | Nudge by 1 or 10 | Arrow keys, with Shift for 10 |
 | Zoom, fit | Cmd-scroll, Cmd-0 |
 | Pan | Scroll, or hold Space and drag |
+| Select several layers | Shift-click them, hold Shift and drag a box around them, or Cmd-A |
+| Group, ungroup | Cmd-G, Shift-Cmd-G |
+| Edit a layer inside a group | Double-click it; Escape steps back out |
 | Raise, lower | Cmd-], Cmd-[ |
 | Duplicate, paste, export | Cmd-D, Cmd-V, Cmd-E |
 | Undo, redo | Cmd-Z, Shift-Cmd-Z |
@@ -75,6 +78,16 @@ Select a photo and press `C`, or click the crop button beside its name. Drag the
 To level a horizon, drag **Straighten**, or drag anywhere outside the box to turn the photo. The box shrinks just enough that no empty corners show.
 
 Nothing is cut away. Crop again to bring back what was outside.
+
+## Groups
+
+Select two or more layers and press `Cmd-G`. A group moves, resizes, turns, fades, hides, duplicates and deletes as one. Double-click a layer to work on it alone; from there, one click reaches the others in the group.
+
+In the layer list (`L`), drag layers to reorder them, or in and out of a group. Shift-click selects a range and Cmd-click adds one.
+
+## Curves
+
+Select a photo and open **Curves**, under Light. Drag the line to brighten or darken that part of the light, for all colors or for red, green or blue alone. The photo's histogram is drawn behind it. To remove a point, double-click it or drag it out of the graph.
 
 ## 3D
 

@@ -19,6 +19,7 @@ pub struct Crop {
     pub clear: bool
     pub bg: retina.Fill
     pub adjust: retina.Adjust
+    pub curves: retina.Curves
     /// Width over height, or 0 for any shape.
     pub ratio: f32 = 0.0
     /// Crop the page to the same box; only offered for an upright photo.
@@ -53,7 +54,7 @@ pub fn App.start_crop(mut a: retina.App) {
     let covers = l.x <= 0.5 && l.y <= 0.5 && l.x + l.w >= a.doc.w - 0.5 && l.y + l.h >= a.doc.h - 0.5
     let upright = l.rot == 0.0
     let k = retina.Crop {
-        layer: l.id, blob: l.blob.clone(), iw, ih, box: was, was, base: was, clear: !a.assets.pictures[p].opaque, bg: a.doc.bg, adjust: l.adjust, page: upright && covers && a.doc.layers.len() == 1, upright
+        layer: l.id, blob: l.blob.clone(), iw, ih, box: was, was, base: was, clear: !a.assets.pictures[p].opaque, bg: a.doc.bg, adjust: l.adjust, curves: l.curves.clone(), page: upright && covers && a.doc.layers.len() == 1, upright
         doc: retina.Doc.new(1.0, 1.0), cam: a.cam, fitted: a.fitted
     }
     k.lay_out()
@@ -72,7 +73,7 @@ priv fn Crop.lay_out(mut k: retina.Crop) {
     let (w, h) = retina.tilted_size(fw, fh, s, c)
     let doc = retina.Doc.new(w, h)
     doc.bg = retina.Fill { a: FLOOR, b: FLOOR }
-    let l = retina.Layer { id: 0, kind: .Image, name: "", x: (w - fw) * 0.5, y: (h - fh) * 0.5, w: fw, h: fh, rot: k.box.tilt, blob: k.blob.clone(), adjust: k.adjust }
+    let l = retina.Layer { id: 0, kind: .Image, name: "", x: (w - fw) * 0.5, y: (h - fh) * 0.5, w: fw, h: fh, rot: k.box.tilt, blob: k.blob.clone(), adjust: k.adjust, curves: k.curves.clone() }
     if k.clear {
         let back = l.clone()
         back.kind = .Rect

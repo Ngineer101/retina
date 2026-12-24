@@ -1,0 +1,185 @@
+/// The curves editor: a graph over the photo's own histogram, with points to drag.
+namespace retina
+
+const GRAPH_PAD: f32 = 10.0
+const GRAPH_W: f32 = 212.0
+const GRAPH_H: f32 = 150.0
+
+/// A point of a curve being dragged.
+pub struct Bend {
+    pub layer: u64
+    pub channel: u64
+    /// The curve when the drag began, the point included, and the curves before that.
+    pub base: Vec<retina.Knot>
+    pub was: retina.Curves
+    pub at: u64
+    /// From the pointer to the point, so taking hold of it never makes it jump.
+    pub dx: f32
+    pub dy: f32
+    /// The point now; `.None` while it is held outside the graph, where letting go removes it.
+    pub now: Option<retina.Knot> = .None
+}
+
+pub fn App.curve_down(mut a: retina.App, x: f32, y: f32, clicks: u32, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = a.current() else { return }
+    let n = a.channel
+    let was = a.doc.layers[i].curves.clone()
+    let k = was.knots(n)
+    let near: Option<u64> = .None
+    let best: f32 = 12.0
+    for p in 0..k.len() {
+        let (dx, dy) = ((k[p].x - x) * GRAPH_W, (k[p].y - y) * GRAPH_H)
+        let far = std.f32.sqrt(dx * dx + dy * dy)
+        if far < best { best = far; near = .Some(p) }
+    }
+    if near is .Some(p) && clicks >= 2 {
+        a.doc.layers[i].curves.set(n, retina.knot_removed(k, p))
+        if !(was == a.doc.layers[i].curves) { a.commit("Curves", mut c) }
+        return
+    }
+    let at: u64 = 0
+    if near is .Some(p) { at = p } else {
+        let .Some(got) = retina.knot_added(k, std.f32.clamp(x, 0.0, 1.0)) else { return }
+        let (more, p) = got
+        k = more
+        at = p
+        a.doc.layers[i].curves.set(n, k)
+    }
+    a.bend = .Some(retina.Bend { layer: a.sel, channel: n, was, at, dx: k[at].x - x, dy: k[at].y - y, now: .Some(k[at]), base: k })
+}
+
+pub fn App.curve_drag(mut a: retina.App, x: f32, y: f32) {
+    let .Some(b) = a.bend.clone() else { return }
+    let .Some(i) = a.doc.index_of(b.layer) else { return }
+    let ox = std.f32.max(0.0 - x, x - 1.0) * GRAPH_W
+    let oy = std.f32.max(0.0 - y, y - 1.0) * GRAPH_H
+    let inner = b.at > 0 && b.at + 1 < b.base.len()
+    let next = if inner && std.f32.max(ox, oy) > 26.0 { retina.knot_removed(b.base, b.at) } else { retina.knot_moved(b.base, b.at, x + b.dx, y + b.dy) }
+    let now: Option<retina.Knot> = if next.len() == b.base.len() { .Some(next[b.at]) } else { .None }
+    a.doc.layers[i].curves.set(b.channel, next)
+    b.now = now
+    a.bend = .Some(move b)
+}
+
+pub fn App.curve_up(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(b) = a.bend else { return }
+    let changed = match a.doc.index_of(b.layer) { .Some(i) => !(a.doc.layers[i].curves == b.was), .None => false }
+    a.bend = .None
+    if changed { a.commit("Curves", mut c) }
+}
+
+/// Keeps the histogram behind the graph in step with the photo and its other adjustments.
+pub fn App.settle_histogram(mut a: retina.App) {
+    if !a.curves { return }
+    let .Some(i) = a.current() else { return }
+    let l = a.doc.layers[i].clone()
+    if !(l.kind is .Image) || l.solid is .Some(_) || (a.histo_of == l.blob && a.histo_adjust == l.adjust && !a.histo.is_empty()) { return }
+    let .Some(p) = a.assets.picture(l.blob) else { return }
+    let n: u64 = 0
+    while n + 1 < a.assets.pictures[p].levels.len() && a.assets.pictures[p].levels[n].w.to_u64() * a.assets.pictures[p].levels[n].h.to_u64() > 90000 { n += 1 }
+    a.histo = retina.histogram(a.assets.pictures[p].levels[n], retina.tone_curves(l.adjust))
+    a.histo_of = l.blob.clone()
+    a.histo_adjust = l.adjust
+}
+
+priv fn channel_ink(n: u64) -> u32 { match n { 0 => INK, 1 => 0xff6b61, 2 => 0x4fcf8e, _ => 0x5b9bff } }
+
+pub fn curve_controls(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>) {
+    let flat = l.curves.is_flat()
+    let head = v.style(ui.Style { radius: 7.0, corners: .Squircle, hover_bg: .Some(wash(0.05)), pad: ui.Insets { left: 2.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+    v.spacer("curves-gap", fixed(1.0), fixed(1.0))
+    v.row("curves", ui.Box { style: head, w: .Fill, h: fixed(26.0), align: .Center, gap: 4.0 }) { mut v =>
+        v.on_click(.ToggleCurves)
+        v.describe(0, if a.curves { "Hide curves" } else { "Show curves" })
+        let t = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ink(SOFT)) })
+        v.text("name", "Curves", t)
+        icon(mut v, "fold", if a.curves { .Open } else { .Shut }, 12.0, ink(SOFT))
+        v.space()
+        // While a point is held, exactly where it is.
+        if a.bend is .Some(b) {
+            let q = type_of(mut v, 11.5, true, INK)
+            v.text("at", match b.now { .Some(k) => "${level(k.x)} → ${level(k.y)}", .None => "Remove" }, q)
+        } else if !flat && !a.curves {
+            let q = type_of(mut v, 11.5, true, INK)
+            v.text("on", "On", q)
+        }
+    }
+    if !a.curves { return }
+    v.row("channels", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        for n in 0..4u64 {
+            let name = ["All", "Red", "Green", "Blue"][n]
+            choice(mut v, name, name, n == a.channel, .Fill, .CurveChannel(n))
+        }
+    }
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, bg: .Some(wash(0.045)), clip_children: true })
+    v.stack("graph", ui.Box { style: s, w: fixed(PANEL_W), h: fixed(GRAPH_H + GRAPH_PAD * 2.0) }) { mut v =>
+        let size = ui.Size { w: PANEL_W, h: GRAPH_H + GRAPH_PAD * 2.0 }
+        v.canvas("light", size) { mut c, _t => histogram_marks(a, mut c) }
+        v.canvas("line", size) { mut c, _t => curve_marks(a, l, mut c) }
+    }
+    v.on_input { move e =>
+        let x = (e.x - GRAPH_PAD) / GRAPH_W
+        let y = 1.0 - (e.y - GRAPH_PAD) / GRAPH_H
+        match e.kind {
+            .Down { button, clicks } => if button is .Left { .Send(.CurveDown { x, y, clicks }) } else { .Take }
+            .Move => if a.bend is .Some(_) { .Send(.CurveDrag { x, y }) } else { .Take }
+            .Up { .. } | .Cancel => .Send(.CurveUp)
+            _ => .Pass
+        }
+    }
+    if flat {
+        let q = type_of(mut v, 11.5, false, SOFT)
+        v.text_box("curve-note", "Drag the line to shape the light. Double-click a point to remove it.", .Fill, .Hug, q)
+    } else {
+        choice(mut v, "curve-reset", "Reset curves", false, .Fill, .CurveReset)
+    }
+}
+
+/// 0 to 255, as photographers count light.
+priv fn level(v: f32) -> i64 { std.f32.round(v * 255.0).to_i64() }
+
+priv fn on_graph(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(GRAPH_PAD + x * GRAPH_W, GRAPH_PAD + (1.0 - y) * GRAPH_H) }
+
+priv fn histogram_marks(a: retina.App, mut c: ui.canvas.Ctx) {
+    if a.histo.len() < 256 { return }
+    let tint = ui.Color.from_rgb(channel_ink(a.channel), 0.08)
+    let from = a.channel * 64
+    for s in 0..63u64 {
+        // The square root keeps the quiet parts visible.
+        let h0 = std.f32.sqrt(a.histo[from + s]) * 0.92
+        let h1 = std.f32.sqrt(a.histo[from + s + 1]) * 0.92
+        let (x0, x1) = (s.to_f32() / 63.0, (s + 1).to_f32() / 63.0)
+        c.tri_solid(on_graph(x0, 0.0), on_graph(x0, h0), on_graph(x1, h1), tint, 0)
+        c.tri_solid(on_graph(x0, 0.0), on_graph(x1, h1), on_graph(x1, 0.0), tint, 0)
+    }
+}
+
+priv fn curve_marks(a: retina.App, l: retina.Layer, mut c: ui.canvas.Ctx) {
+    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(INK, 0.04) }
+    for q in 1..4u64 {
+        let t = q.to_f32() * 0.25
+        c.line(on_graph(t, 0.0), on_graph(t, 1.0), grid)
+        c.line(on_graph(0.0, t), on_graph(1.0, t), grid)
+    }
+    c.line(on_graph(0.0, 0.0), on_graph(1.0, 1.0), grid)
+    for n in 0..4u64 { if n != a.channel { curve_line(l.curves, n, 1.0, 0.3, mut c) } }
+    curve_line(l.curves, a.channel, 2.0, 1.0, mut c)
+    let held: Option<u64> = match a.bend { .Some(b) => if b.now is .Some(_) { .Some(b.at) } else { .None }, .None => .None }
+    let k = l.curves.knots(a.channel)
+    for i in 0..k.len() {
+        let p = on_graph(k[i].x, k[i].y)
+        let on = held is .Some(h) && h == i
+        c.arc(p, 2.2, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 4.4, ink: ink(if on { channel_ink(a.channel) } else { PANEL }) })
+        c.arc(p, 4.4, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 1.8, ink: ink(channel_ink(a.channel)) })
+    }
+}
+
+/// Untouched curves of the other colors are left out.
+priv fn curve_line(k: retina.Curves, n: u64, width: f32, strength: f32, mut c: ui.canvas.Ctx) {
+    let one = retina.Curves {}
+    one.set(0, k.knots(n))
+    if strength < 1.0 && one.is_flat() { return }
+    let t = retina.curve_table(k.knots(n))
+    let st = ui.canvas.StrokeStyle { width, ink: ui.Color.from_rgb(channel_ink(n), strength), caps: 1 }
+    for s in 0..51u64 { c.line(on_graph(s.to_f32() / 51.0, t[s * 5]), on_graph((s + 1).to_f32() / 51.0, t[(s + 1) * 5]), st) }
+}

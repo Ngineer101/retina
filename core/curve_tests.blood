@@ -1,0 +1,59 @@
+namespace retina
+
+priv fn kn(x: f32, y: f32) -> retina.Knot { retina.Knot { x, y } }
+
+test "an untouched curve changes nothing, not even the file" {
+    let c = retina.Curves {}
+    let t = retina.curve_table(c.knots(0))
+    for i in 0..256u64 { assert std.f32.abs(t[i] - i.to_f32() / 255.0) < 0.00001 }
+    c.set(0, [kn(0.0, 0.0), kn(0.5, 0.7), kn(1.0, 1.0)])
+    assert !c.is_flat()
+    c.set(0, retina.knot_removed(c.knots(0), 1))
+    assert c == retina.Curves {}
+}
+
+test "a curve passes through its points and never overshoots them" {
+    let k: Vec<retina.Knot> = [kn(0.1, 0.0), kn(0.3, 0.6), kn(0.5, 0.62), kn(0.7, 0.2), kn(1.0, 0.9)]
+    let t = retina.curve_table(k)
+    for p in k { assert std.f32.abs(retina.curve_at(t, p.x) - p.y) < 0.01 }
+    for i in 0..256u64 {
+        let x = i.to_f32() / 255.0
+        assert t[i] <= 0.9001
+        if x < 0.1 { assert t[i] == 0.0 }
+        if x > 0.3 && x < 0.5 { assert t[i] >= 0.5999 && t[i] <= 0.6201 }
+        if i > 0 && x < 0.5 { assert t[i] >= t[i - 1] - 0.00001 }
+    }
+}
+
+test "points go in on the curve, stop at their neighbours, and ends stay" {
+    let k = retina.Curves {}.knots(0)
+    let .Some(got) = retina.knot_added(k, 0.25) else { assert false; return }
+    let (three, at) = got
+    assert at == 1 && three.len() == 3 && std.f32.abs(three[1].y - 0.25) < 0.001
+    assert retina.knot_added(three, 0.255) is .None
+    let far = retina.knot_moved(three, 1, 5.0, 0.0 - 3.0)
+    assert far[1].x < 1.0 && far[1].x > 0.9 && far[1].y == 0.0
+    assert retina.knot_moved(three, 0, 0.9, 0.3)[0].x < 0.25
+    assert retina.knot_removed(retina.knot_moved(three, 0, 0.1, 0.3), 0) == three
+}
+
+test "each color has its own curve, and the one for all comes last" {
+    let c = retina.Curves {}
+    c.set(1, [kn(0.0, 1.0), kn(1.0, 0.0)])
+    let t = retina.tone_table(retina.Adjust {}, c)
+    assert t[0] == 255 && t[255] == 0 && t[256] == 0 && t[511] == 255
+    c.set(0, [kn(0.0, 0.0), kn(1.0, 0.5)])
+    let u = retina.tone_table(retina.Adjust {}, c)
+    assert u[0] == 128 && u[511] == 128
+    // The other adjustments still happen first.
+    let bright = retina.Adjust { exposure: 0.5 }
+    let v = retina.tone_table(bright, c)
+    let plain = retina.tone_curves(bright)
+    for i in 256..512u64 { assert std.i64.abs(v[i].to_i64() * 2 - plain[i].to_i64()) <= 2 }
+}
+
+test "a histogram shows where the light is" {
+    let img = image.Image { w: 4, h: 1, pixels: [128, 0, 40, 255, 128, 0, 40, 255, 128, 0, 200, 255, 9, 9, 9, 0] }
+    let h = retina.histogram(img, retina.tone_curves(retina.Adjust {}))
+    assert h.len() == 256 && h[64 + 32] == 1.0 && h[128] == 1.0 && h[192 + 10] == 1.0 && h[192 + 50] == 0.5
+}

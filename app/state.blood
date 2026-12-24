@@ -16,6 +16,12 @@ pub enum Grab {
     Crop { hx: f32, hy: f32, x: f32, y: f32, from: retina.CropBox }
     /// Straightening by turning the photo about its middle, from where it and the pointer started.
     Straighten { from: f32, tilt: f32 }
+    /// Several layers together, from where they were in `befores`.
+    MoveAll { x: f32, y: f32 }
+    ScaleAll { hx: f32, hy: f32 }
+    TurnAll { from: f32 }
+    /// Drawing a box around layers to choose them.
+    Marquee { x: f32, y: f32, x2: f32, y2: f32 }
 }
 
 @derive(Copy, Eq)
@@ -57,6 +63,16 @@ pub enum Msg {
     KeepSolid(u64)
     Select(u64)
     ToggleHidden(u64)
+    SelectAll, Group, Ungroup
+    GroupName(str)
+    Fold(u64)
+    RowDown { id: u64, y: f32, shift: bool, more: bool }
+    RowDrag { x: f32, y: f32 }
+    RowUp(bool)
+    ToggleCurves, CurveUp, CurveReset
+    CurveChannel(u64)
+    CurveDown { x: f32, y: f32, clicks: u32 }
+    CurveDrag { x: f32, y: f32 }
     Scrub { knob: retina.Knob, value: f32, done: bool }
     Paint(u32)
     PaintHex(str)
@@ -156,6 +172,28 @@ pub struct App {
     pub doc: retina.Doc = retina.Doc.new(1080.0, 1080.0)
     pub assets: retina.Assets
     pub sel: u64 = 0
+    /// A group or several layers, chosen instead of one.
+    pub picked: Vec<u64> = []
+    /// Those layers as they were when the drag began, and how far they have been turned since.
+    pub befores: Vec<retina.Layer> = []
+    pub turned: f32 = 0.0
+    /// What was chosen before a box was drawn.
+    pub base: Vec<u64> = []
+    /// Pressed but not dragged yet: letting go chooses this layer, or adds or removes it.
+    pub tap: u64 = 0
+    pub tap_adds: bool = false
+    /// In the layer list: the groups folded shut, where a range starts, and what is being dragged.
+    pub folded: Vec<u64> = []
+    pub anchor: u64 = 0
+    pub carry: Option<retina.Carry> = .None
+    /// The curves editor is open, and which curve it shows.
+    pub curves: bool = false
+    pub channel: u64 = 0
+    pub bend: Option<retina.Bend> = .None
+    /// The histogram behind it, and what that was made from.
+    pub histo: Vec<f32> = []
+    pub histo_of: str = ""
+    pub histo_adjust: retina.Adjust = retina.Adjust {}
     pub hover: u64 = 0
     pub grab: retina.Grab = .None
     /// The selected layer as it was when the drag began.
@@ -226,8 +264,9 @@ pub struct App {
     pub art: u64 = 0
     /// When a 3D object last changed.
     pub turned_ns: u64 = 0
-    /// 3D words changed and not yet saved as a version; the number tells later changes apart.
+    /// Words typed in a panel and not yet saved as a version; the number tells later changes apart.
     pub retyped: bool = false
+    pub retyped_what: str = ""
     pub retype_id: u64 = 0
     pub now_ms: u64 = 0
     pub shot: ui.ImageId = ui.ImageId.none()
@@ -283,6 +322,7 @@ pub fn App.say(mut a: retina.App, text: str, mut c: ui.Cmds<retina.Msg>) {
 /// Saves the document as a version and refreshes what the history shows.
 pub fn App.commit(mut a: retina.App, action: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
     let failed = false
+    a.doc.tidy()
     a.settle_solids()
     a.retyped = false
     if a.editing() { try { let _ = a.repo.commit(a.doc, action)? } catch { _ => { failed = true } } }
@@ -335,7 +375,9 @@ priv fn show_head(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys
             a.doc = move d
             if reshaped { a.refit() }
             if !retina.load_assets(mut a.assets, dir, a.doc) { a.say("An image in this version is missing or damaged.", mut c) }
-            if a.doc.index_of(a.sel) is .None { a.sel = 0 }
+            a.keep_chosen()
+            a.carry = .None
+            a.bend = .None
             a.caret = .None
             a.reframing = false
         }
@@ -412,7 +454,8 @@ pub fn App.zoom_at(mut a: retina.App, x: f32, y: f32, factor: f32) {
 
 priv fn add_layer(mut a: retina.App, move l: retina.Layer, action: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
     settle_text(mut l, a.assets)
-    a.sel = a.doc.add(move l)
+    let new_id = a.doc.add(move l)
+    a.choose(new_id)
     a.reframing = false
     a.commit(action, mut c)
 }
@@ -450,7 +493,7 @@ priv fn finish_text(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.s
     let .Some(i) = a.current() else { return }
     if a.doc.layers[i].text.trim().is_empty() {
         let _: Option<retina.Layer> = try a.doc.layers.remove(i)
-        a.sel = 0
+        a.choose(0)
         if !a.fresh_text { a.commit("Deleted text", mut c) }
     } else {
         a.doc.layers[i].name = short_name(a.doc.layers[i].text)
@@ -465,11 +508,12 @@ pub fn short_name(text: str) -> str {
     "${line[0..line.floor_char_boundary(23)]}…"
 }
 
-priv fn press(mut a: retina.App, x: f32, y: f32, clicks: u32, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn press(mut a: retina.App, x: f32, y: f32, clicks: u32, shift: bool, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
     let px = (x - a.cam.ox) / a.cam.scale
     let py = (y - a.cam.oy) / a.cam.scale
     a.panel = .None
     if a.space { a.grab = .Pan { x, y }; return }
+    if a.press_frame(x, y) { return }
     if a.current() is .Some(i) {
         if a.caret is .Some(_) {
             if a.doc.layers[i].contains(px, py, 4.0 / a.cam.scale) {
@@ -504,9 +548,10 @@ priv fn press(mut a: retina.App, x: f32, y: f32, clicks: u32, mut c: ui.Cmds<ret
     }
     match a.doc.hit(px, py, 3.0 / a.cam.scale) {
         .Some(id) => {
+            if a.press_many(id, px, py, clicks, shift) { return }
             let already = id == a.sel
             if !already { a.reframing = false }
-            a.sel = id
+            a.choose(id)
             let .Some(i) = a.current() else { return }
             let l = a.doc.layers[i].clone()
             if clicks >= 2 && l.kind is .Text {
@@ -516,12 +561,13 @@ priv fn press(mut a: retina.App, x: f32, y: f32, clicks: u32, mut c: ui.Cmds<ret
             if clicks >= 2 && l.kind is .Image && !(l.solid is .Some(s) && s.form is .Ball) { a.reframing = !a.reframing }
             // A picture filling the page is a backdrop: the first press only selects it, so
             // reaching for something on top of it never knocks it out of place.
-            if !already && l.x <= 0.0 && l.y <= 0.0 && l.x + l.w >= a.doc.w && l.y + l.h >= a.doc.h { return }
+            if !already && is_backdrop(a.doc, l) { return }
             a.grab = if a.reframing && l.solid is .Some(s) { .Reframe { x: px, y: py, px: s.turn, py: s.tilt } } else if a.reframing { .Reframe { x: px, y: py, px: l.pan_x, py: l.pan_y } } else { .Move { x: px, y: py, lx: l.x, ly: l.y } }
             a.before = .Some(l)
         }
         .None => {
-            a.sel = 0
+            if shift { a.tap = 0; a.begin_marquee(px, py); return }
+            a.choose(0)
             a.reframing = false
             a.grab = .Pan { x, y }
         }
@@ -548,21 +594,12 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
             let dx = px - fx
             let dy = py - fy
             if shift { if std.f32.abs(dx) > std.f32.abs(dy) { dy = 0.0 } else { dx = 0.0 } }
-            let w = a.doc.layers[i].w
-            let h = a.doc.layers[i].h
-            let xs: Vec<f32> = [0.0, a.doc.w * 0.5, a.doc.w]
-            let ys: Vec<f32> = [0.0, a.doc.h * 0.5, a.doc.h]
-            for o in a.doc.layers {
-                if o.id == a.sel || o.hidden || o.rot != 0.0 { continue }
-                for k in [0.0f32, 0.5, 1.0] { xs.push(o.x + o.w * k); ys.push(o.y + o.h * k) }
-            }
-            let reach = 5.0 / a.cam.scale
-            let (nx, gx) = snap(lx + dx, w, xs, reach)
-            let (ny, gy) = snap(ly + dy, h, ys, reach)
+            let from = a.doc.layers[i].clone()
+            from.x = lx
+            from.y = ly
+            let (nx, ny) = snap_box(mut a, [from.id], from, dx, dy)
             a.doc.layers[i].x = nx
             a.doc.layers[i].y = ny
-            a.guide_x = gx
-            a.guide_y = gy
         }
         .Resize { hx, hy } => {
             let .Some(i) = a.current() else { return }
@@ -586,6 +623,7 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
         }
         // The crop tool moves its own box.
         .Crop { .. } | .Straighten { .. } => {}
+        .MoveAll { .. } | .ScaleAll { .. } | .TurnAll { .. } | .Marquee { .. } => a.drag_many(px, py, shift)
         .Reframe { x: fx, y: fy, px: ox, py: oy } => {
             let .Some(i) = a.current() else { return }
             if a.doc.layers[i].solid is .Some(s) {
@@ -621,6 +659,7 @@ priv fn release(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.F
     a.grab = .None
     a.guide_x = .None
     a.guide_y = .None
+    if grab is .MoveAll { .. } || grab is .ScaleAll { .. } || grab is .TurnAll { .. } || grab is .Marquee { .. } { a.release_many(grab, mut c); return }
     let .Some(i) = a.current() else { return }
     let changed = match a.before { .Some(b) => !(b == a.doc.layers[i]), .None => false }
     a.before = .None
@@ -768,19 +807,20 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
     // Buttons hand the keyboard back to the canvas, so typing and shortcuts carry on.
     let hand_back = match m {
         .Undo | .Redo | .Delete | .Duplicate | .Reorder(_) | .AddRect | .AddEllipse | .AddImage | .AddSolid | .Shape(_) | .Made(_) | .ToggleHidden(_) | .Paint(_) | .PaintSecond(_)
-        | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi | .CancelAi | .RetryAi | .DismissAi | .Compare(_) => true
+        | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi | .CancelAi | .RetryAi | .DismissAi | .Compare(_)
+        | .SelectAll | .Group | .Ungroup | .Fold(_) | .RowUp(_) | .ToggleCurves | .CurveUp | .CurveReset | .CurveChannel(_) => true
         .Scrub { knob: _, value: _, done } => done
         _ => false
     }
     // Typing 3D words saves one version when it pauses or something else is done, not one per letter.
-    let quiet = match m { .SolidText(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) => true, _ => false }
-    if a.retyped && !quiet { a.commit("Edited 3D text", mut c) }
+    let quiet = match m { .SolidText(_) | .GroupName(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) => true, _ => false }
+    if a.retyped && !quiet { a.commit(a.retyped_what.clone(), mut c) }
     if a.crop is .Some(_) {
         let .Some(rest) = a.crop_message(move m, mut c) else { return move c }
         m = move rest
     }
     match move m {
-        .Press { x, y, clicks, shift } => { let _ = shift; press(mut a, x, y, clicks, mut c) }
+        .Press { x, y, clicks, shift } => press(mut a, x, y, clicks, shift, mut c)
         .Hover { x, y, shift } => drag(mut a, x, y, shift)
         .Release => release(mut a, mut c)
         .Wheel { x, y, dx, dy, zoom } => {
@@ -807,39 +847,39 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             if moved { show_head(mut a, mut c) }
         }
         .Delete => {
-            if a.caret is .None && a.current() is .Some(i) {
-                let name = a.doc.layers[i].name.clone()
-                let _: Option<retina.Layer> = try a.doc.layers.remove(i)
-                a.sel = 0
+            let ids = a.chosen()
+            if a.caret is .None && !ids.is_empty() {
+                let name = a.chosen_name()
+                a.doc.layers.retain { l => !ids.contains(l.id) }
+                a.choose(0)
                 a.commit("Deleted $name", mut c)
                 refresh_palette(mut a)
             }
         }
         .Duplicate => {
-            if a.current() is .Some(i) {
-                let l = a.doc.layers[i].clone()
-                let off = 24.0 / a.cam.scale
-                l.x += off
-                l.y += off
-                let what = "Duplicated ${l.name}"
-                add_layer(mut a, l, what, mut c)
+            finish_text(mut a, mut c)
+            let ids = a.chosen()
+            if !ids.is_empty() {
+                let name = a.chosen_name()
+                let made = a.doc.duplicate(ids, 24.0 / a.cam.scale)
+                if a.doc.whole_group(made) is .Some(g) { a.pick_group(g) } else { a.pick(made) }
+                a.commit("Duplicated $name", mut c)
             }
         }
         .Reorder(dir) => {
-            if a.current() is .Some(i) {
-                let to = if dir is .Up { i + 1 } else if i > 0 { i - 1 } else { 0 }
-                if to < a.doc.layers.len() && to != i {
-                    a.doc.reorder(i, to)
-                    let name = a.doc.layers[to].name.clone()
-                    a.commit(if dir is .Up { "Raised $name" } else { "Lowered $name" }, mut c)
-                }
+            let ids = a.chosen()
+            if a.doc.step(ids, dir is .Up) {
+                let name = a.chosen_name()
+                a.commit(if dir is .Up { "Raised $name" } else { "Lowered $name" }, mut c)
             }
         }
         .Escape => {
             if a.caret is .Some(_) { finish_text(mut a, mut c) }
             else if !(a.panel is .None) { a.panel = .None }
             else if a.reframing { a.reframing = false }
-            else if a.sel != 0 { a.sel = 0 }
+            // Out of a group first, then away from it.
+            else if a.current() is .Some(i) && a.doc.layers[i].group != 0 { a.pick_group(a.doc.layers[i].group) }
+            else if !a.chosen().is_empty() { a.choose(0) }
             else if a.ai { a.ai = false; a.refit() }
         }
         .ZoomFit => a.fit()
@@ -851,7 +891,8 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             let w = a.doc.w * 0.8
             let l = retina.Layer { id: 0, kind: .Text, name: "Text", x: (a.doc.w - w) * 0.5, y: a.doc.h * 0.5 - size * 0.55, w, h: size, size, align: 1, fill: retina.Fill { a: ink_on_page(a) } }
             settle_text(mut l, a.assets)
-            a.sel = a.doc.add(move l)
+            let new_id = a.doc.add(move l)
+            a.choose(new_id)
             a.caret = .Some(0)
             a.fresh_text = true
             c.focus(stage_id())
@@ -895,12 +936,10 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         .SolidText(t) => {
             if a.current() is .Some(i) && a.doc.layers[i].solid is .Some(_) {
                 a.doc.layers[i].text = t
-                a.retyped = true
-                a.retype_id += 1
-                c.after(std.time.millis(900), .KeepSolid(a.retype_id))
+                a.retype("Edited 3D text", mut c)
             }
         }
-        .KeepSolid(id) => { if a.retyped && id == a.retype_id { a.commit("Edited 3D text", mut c) } }
+        .KeepSolid(id) => { if a.retyped && id == a.retype_id { a.commit(a.retyped_what.clone(), mut c) } }
         .AddImage => {
             finish_text(mut a, mut c)
             let picked: Vec<str> = []
@@ -923,11 +962,46 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         }
         .Select(id) => {
             finish_text(mut a, mut c)
-            a.sel = id
-            a.reframing = false
+            if a.doc.group_at(id) is .Some(_) { a.pick_group(id) } else { a.pick([id]) }
+            a.anchor = id
             c.focus(stage_id())
         }
+        .SelectAll => {
+            if a.caret is .None {
+                let all: Vec<u64> = []
+                for i in 0..a.doc.layers.len() { if !a.doc.is_hidden(i) && !a.doc.layers[i].locked { all.push(a.doc.layers[i].id) } }
+                if !all.is_empty() { a.pick(all) }
+            }
+        }
+        .Group => { if a.editing() { finish_text(mut a, mut c); a.group_chosen(mut c) } }
+        .Ungroup => { if a.editing() { finish_text(mut a, mut c); a.ungroup_chosen(mut c) } }
+        .GroupName(t) => {
+            if a.chosen_group() is .Some(g) {
+                a.doc.groups[g].name = t
+                a.retype("Renamed a group", mut c)
+            }
+        }
+        .Fold(g) => { if a.folded.contains(g) { a.folded.retain { x => x != g } } else { a.folded.push(g) } }
+        .RowDown { id, y, shift, more } => { finish_text(mut a, mut c); a.row_down(id, y, shift, more) }
+        .RowDrag { x, y } => a.row_drag(x, y)
+        .RowUp(keep) => a.row_up(keep, mut c)
+        .ToggleCurves => { a.curves = !a.curves }
+        .CurveChannel(n) => { a.channel = n }
+        .CurveDown { x, y, clicks } => a.curve_down(x, y, clicks, mut c)
+        .CurveDrag { x, y } => a.curve_drag(x, y)
+        .CurveUp => a.curve_up(mut c)
+        .CurveReset => {
+            if a.current() is .Some(i) {
+                a.doc.layers[i].curves = retina.Curves {}
+                a.commit("Reset curves", mut c)
+            }
+        }
         .ToggleHidden(id) => {
+            if a.doc.group_at(id) is .Some(g) {
+                a.doc.groups[g].hidden = !a.doc.groups[g].hidden
+                let name = a.doc.groups[g].name.clone()
+                a.commit(if a.doc.groups[g].hidden { "Hid $name" } else { "Showed $name" }, mut c)
+            }
             if a.doc.index_of(id) is .Some(i) {
                 a.doc.layers[i].hidden = !a.doc.layers[i].hidden
                 let name = a.doc.layers[i].name.clone()
@@ -935,6 +1009,10 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             }
         }
         .Scrub { knob, value, done } => {
+            if knob is .Opacity && a.chosen_group() is .Some(g) {
+                a.doc.groups[g].opacity = value
+                if done { a.commit(knob_name(knob), mut c) }
+            }
             if a.current() is .Some(i) {
                 set_knob(mut a.doc.layers[i], knob, value)
                 settle_text(mut a.doc.layers[i], a.assets)
@@ -1022,7 +1100,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         .Home => {
             finish_text(mut a, mut c)
             a.repo = retina.Repo.none()
-            a.sel = 0
+            a.choose(0)
             a.panel = .None
             a.assets.pictures = []
             a.load_recents()
@@ -1077,8 +1155,17 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         .ClearToast(id) => { if id == a.toast_id { a.toast = "" } }
     }
     a.settle_solids()
+    a.settle_histogram()
     if hand_back && a.editing() { c.focus(stage_id()) }
     move c
+}
+
+/// Saves what is being typed in a panel as one version, once it pauses.
+priv fn App.retype(mut a: retina.App, what: str, mut c: ui.Cmds<retina.Msg>) {
+    a.retyped = true
+    a.retyped_what = what.clone()
+    a.retype_id += 1
+    c.after(std.time.millis(900), .KeepSolid(a.retype_id))
 }
 
 /// White or near-black, whichever reads better on the page.
@@ -1092,7 +1179,7 @@ priv fn ink_on_page(a: retina.App) -> u32 {
 
 pub fn App.open_editor(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs } {
     a.started = true
-    a.sel = 0
+    a.choose(0)
     a.assets.pictures = []
     a.sharp = []
     a.tracer = retina.Tracer.none()
@@ -1146,9 +1233,13 @@ priv fn stage_key(mut a: retina.App, key: ui.KeyIn, mods: ui.Mods, repeat: bool,
         }
         _ => return
     }
-    if a.current() is .Some(i) {
-        a.doc.layers[i].x += dx
-        a.doc.layers[i].y += dy
-        a.commit("Nudged ${a.doc.layers[i].name}", mut c)
+    let ids = a.chosen()
+    if ids.is_empty() { return }
+    for i in 0..a.doc.layers.len() {
+        if ids.contains(a.doc.layers[i].id) {
+            a.doc.layers[i].x += dx
+            a.doc.layers[i].y += dy
+        }
     }
+    a.commit("Nudged ${a.chosen_name()}", mut c)
 }

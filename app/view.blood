@@ -81,6 +81,8 @@ pub fn draw(a: retina.App, mut v: ui.View<retina.Msg>) {
     v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .ZoomIn)
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .ZoomOut)
     v.key(.Char { ch: ']' }, ui.Mods { cmd: true }, .Reorder(.Up))
+    v.key(.Char { ch: 'g' }, ui.Mods { cmd: true }, .Group)
+    v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .Ungroup)
     v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Reorder(.Down))
     let root = v.style(ui.Style { bg: .Some(ink(FLOOR)) })
     v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
@@ -242,6 +244,15 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
                 let typing = a.caret is .Some(_) && key is .Char { .. }
                 // Space alone would press the focused control instead of arriving as text.
                 if a.caret is .Some(_) && key is .Space { return .Send(.Typed { text: " " }) }
+                // Handled here, not as window shortcuts, which would take these keys from text fields.
+                if e.mods.cmd {
+                    match key {
+                        .Char { ch: 'z' } => return .Send(if e.mods.shift { .Redo } else { .Undo })
+                        .Char { ch: 'v' } => return .Send(.Paste)
+                        .Char { ch: 'a' } => return .Send(.SelectAll)
+                        _ => {}
+                    }
+                }
                 if e.mods.cmd || e.mods.ctrl || typing { .Pass } else { .Send(.Key { key, mods: e.mods, repeat }) }
             }
             .KeyUp { key } => .Send(.KeyUp { key })
@@ -249,10 +260,6 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
             _ => .Pass
         }
     }
-    // Bound to the canvas, not the window: a window shortcut would take these keys from text fields.
-    v.on_key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
-    v.on_key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
-    v.on_key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
     // Cropping is a moment on its own: everything else steps back until it is done.
     if a.crop is .Some(k) { retina.crop_panel(k, mut v); return }
     if a.layers { layer_list(a, mut v) }
@@ -266,9 +273,8 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
 priv fn marks(a: retina.App, mut c: ui.canvas.Ctx) {
     if a.crop is .Some(k) { retina.crop_marks(a, k, mut c); return }
     let blue = ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) }
-    if a.hover != 0 && a.hover != a.sel && a.grab is .None {
-        if a.doc.index_of(a.hover) is .Some(h) { outline(a.doc.layers[h], a.cam, mut c, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(BLUE, 0.5) }) }
-    }
+    if a.grab is .None && a.hover_box() is .Some(h) { outline(h, a.cam, mut c, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(BLUE, 0.5) }) }
+    many_marks(a, mut c)
     let pink = ui.canvas.StrokeStyle { width: 1.0, ink: ink(0xff2d78) }
     if a.guide_x is .Some(g) {
         let x = g * a.cam.scale + a.cam.ox
@@ -407,38 +413,6 @@ priv fn tools(a: retina.App, mut v: ui.View<retina.Msg>) {
     }
 }
 
-priv fn layer_list(a: retina.App, mut v: ui.View<retina.Msg>) {
-    v.col("layers-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 70.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        let s = card(mut v, 6.0, 16.0)
-        v.col("layers", ui.Box { style: s, w: fixed(224.0), h: .Hug, gap: 1.0 }) { mut v =>
-            if a.doc.layers.is_empty() {
-                let q = v.style(ui.Style { pad: ui.Insets.all(10.0), color: .Some(ink(SOFT)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
-                v.text("empty", "Nothing on the page yet", q)
-            }
-            let n = a.doc.layers.len()
-            for k in 0..std.num.min(n, 14) {
-                let l = a.doc.layers[n - 1 - k]
-                let on = l.id == a.sel
-                let r = v.style(ui.Style { radius: 9.0, corners: .Squircle, pad: ui.Insets { left: 10.0, top: 3.0, right: 4.0, bottom: 3.0 }, bg: if on { .Some(ui.Color.from_rgb(BLUE, 0.07)) } else { .None }, hover_bg: .Some(if on { ui.Color.from_rgb(BLUE, 0.07) } else { wash(0.05) }) })
-                v.row_ix(l.id, ui.Box { style: r, w: .Fill, h: fixed(34.0), align: .Center, gap: 9.0 }) { mut v =>
-                    v.on_click(.Select(l.id))
-                    v.describe(0, l.name)
-                    let which: retina.Icon = match l.kind { .Image => if l.solid is .Some(_) { .Cube } else { .Image }, .Text => .Text, .Rect => .Rect, .Ellipse => .Ellipse }
-                    icon(mut v, "kind", which, 15.0, ink(if on { BLUE } else { SOFT }))
-                    let t = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ink(if on { BLUE } else { INK })), opacity: if l.hidden { 0.4 } else { 1.0 } })
-                    v.text_box("name", l.name, .Fill, fixed(17.0), t)
-                    if on {
-                        tool(mut v, "up", "Raise", .Up, 24.0, false, true, .Reorder(.Up))
-                        tool(mut v, "down", "Lower", .Down, 24.0, false, true, .Reorder(.Down))
-                    }
-                    if on || l.hidden { tool(mut v, "eye", if l.hidden { "Show" } else { "Hide" }, if l.hidden { .EyeOff } else { .Eye }, 24.0, false, true, .ToggleHidden(l.id)) }
-                }
-            }
-        }
-        solid(mut v)
-    }
-}
-
 pub const PANEL_W: f32 = 232.0
 
 /// A labelled value that is dragged anywhere along its width; double-width targets, no tiny thumb.
@@ -500,8 +474,10 @@ priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
           v.scroll("knobs", ui.Box { w: .Fill, h: .Hug, max_h: room, gap: 5.0 }) { mut v =>
             match i {
                 .None => {
-                    heading(mut v, "h", "Page")
-                    paint(a, mut v)
+                    if a.picked.is_empty() {
+                        heading(mut v, "h", "Page")
+                        paint(a, mut v)
+                    } else { many_controls(a, mut v) }
                 }
                 .Some(at) => {
                     let l = a.doc.layers[at]
@@ -513,7 +489,7 @@ priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
                         tool(mut v, "trash", "Delete", .Trash, 26.0, false, true, .Delete)
                     }
                     match l.kind {
-                        .Image => { if l.solid is .Some(s) { retina.solid_controls(a, l, s, mut v) } else { image_controls(l, mut v) } }
+                        .Image => { if l.solid is .Some(s) { retina.solid_controls(a, l, s, mut v) } else { image_controls(a, l, mut v) } }
                         .Text => { text_controls(a, l, mut v); paint(a, mut v) }
                         _ => {
                             paint(a, mut v)
@@ -530,7 +506,7 @@ priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
     }
 }
 
-priv fn image_controls(l: retina.Layer, mut v: ui.View<retina.Msg>) {
+priv fn image_controls(a: retina.App, l: retina.Layer, mut v: ui.View<retina.Msg>) {
     let all = retina.looks()
     for r in 0..2u64 {
         v.row_at("looks", r, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
@@ -549,6 +525,7 @@ priv fn image_controls(l: retina.Layer, mut v: ui.View<retina.Msg>) {
     scrub(mut v, l, .Contrast, 0.0 - 1.0, 1.0)
     scrub(mut v, l, .Highlights, 0.0 - 1.0, 1.0)
     scrub(mut v, l, .Shadows, 0.0 - 1.0, 1.0)
+    curve_controls(a, l, mut v)
     heading(mut v, "colour", "Color")
     scrub(mut v, l, .Warmth, 0.0 - 1.0, 1.0)
     scrub(mut v, l, .Tint, 0.0 - 1.0, 1.0)
