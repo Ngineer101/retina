@@ -1,0 +1,125 @@
+namespace retina
+
+priv fn part(c: u32, n: u32) -> f32 { ((c >> n) & 255).to_f32() }
+
+priv fn mixes(b: retina.Blend, d: u32, s: u32) -> u32 {
+    let (r, g, u) = b.mix(part(d, 16), part(d, 8), part(d, 0), part(s, 16), part(s, 8), part(s, 0))
+    ((r + 0.5).to_u32() << 16) | ((g + 0.5).to_u32() << 8) | (u + 0.5).to_u32()
+}
+
+test "blend modes mix as the standard says" {
+    for c in [0x000000u32, 0xffffff, 0x336699, 0xff8000] {
+        assert mixes(.Normal, 0x123456, c) == c
+        // What each is known for leaving alone.
+        assert mixes(.Multiply, c, 0xffffff) == c && mixes(.Multiply, c, 0) == 0
+        assert mixes(.Screen, c, 0) == c && mixes(.Screen, c, 0xffffff) == 0xffffff
+        assert mixes(.ColorBurn, c, 0xffffff) == c && mixes(.ColorDodge, c, 0) == c
+        assert mixes(.Difference, c, 0) == c && mixes(.Difference, c, c) == 0 && mixes(.Exclusion, c, 0) == c
+        assert mixes(.Darken, c, 0xffffff) == c && mixes(.Lighten, c, 0) == c
+        assert mixes(.Hue, c, c) == c && mixes(.Saturation, c, c) == c && mixes(.Color, c, c) == c && mixes(.Luminosity, c, c) == c
+        // A grey has no colour to give.
+        let grey = mixes(.Color, c, 0x808080)
+        assert (grey >> 16) == (grey & 255) && ((grey >> 8) & 255) == (grey & 255)
+    }
+    assert mixes(.Multiply, 0x808080, 0x808080) == 0x404040 && mixes(.Screen, 0x808080, 0x808080) == 0xc0c0c0
+    assert mixes(.Overlay, 0x404040, 0x808080) == mixes(.HardLight, 0x808080, 0x404040)
+    assert mixes(.HardLight, 0x336699, 0) == 0 && mixes(.HardLight, 0x336699, 0xffffff) == 0xffffff
+    assert mixes(.SoftLight, 0x404040, 0xffffff) == 0x808080 && mixes(.SoftLight, 0x808080, 0) == 0x404040
+}
+
+test "every mode stays a color whatever it mixes" {
+    let steps: Vec<f32> = [0.0, 1.0, 64.0, 128.0, 254.0, 255.0]
+    for b in retina.blends() { for x in steps { for y in steps { for z in steps { for s in steps {
+        let (r, g, u) = b.mix(x, y, z, z, s, x)
+        for v in [r, g, u] { assert v >= 0.0 && v <= 255.0 }
+    } } } } }
+}
+
+/// White page, a grey square, and on it a red one that multiplies.
+priv fn tinted() -> retina.Doc {
+    let d = retina.Doc.new(20.0, 10.0)
+    let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "under", w: 10.0, h: 10.0, fill: retina.Fill { a: 0x808080 } })
+    let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "over", w: 20.0, h: 10.0, fill: retina.Fill { a: 0xff8000 }, blend: .Multiply })
+    d
+}
+
+priv fn shown_at(d: retina.Doc, x: u64) -> u32 needs { std.tasks.Tasks } {
+    let img = retina.render_page(d, retina.Assets { faces: [], pictures: [] }, 1.0)
+    let i = (5 * 20 + x) * 4
+    assert img.pixels[i + 3] == 255
+    (img.pixels[i].to_u32() << 16) | (img.pixels[i + 1].to_u32() << 8) | img.pixels[i + 2].to_u32()
+}
+
+test "a layer blends with what is under it, as much as it is opaque" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = tinted()
+        assert shown_at(d, 5) == 0x804000 && shown_at(d, 15) == 0xff8000
+        d.layers[1].opacity = 0.5
+        assert shown_at(d, 5) == 0x806040
+    }
+}
+
+test "a group with a mode blends as one picture, and one without lets its layers through" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = tinted()
+        let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "top", w: 20.0, h: 5.0, y: 3.0, fill: retina.Fill { a: 0x00ff00 } })
+        let g = d.group([2, 3])
+        // The green covers the red inside the group, so only green multiplies.
+        d.groups[0].blend = .Multiply
+        assert shown_at(d, 5) == 0x008000 && shown_at(d, 15) == 0x00ff00
+        d.layers[2].hidden = true
+        // Nothing is under the red in its group, so there it is itself; the group multiplies.
+        assert shown_at(d, 5) == 0x804000
+        d.groups[0].opacity = 0.5
+        assert shown_at(d, 5) == 0x806040
+        d.groups[0].blend = .Normal
+        d.groups[0].opacity = 1.0
+        assert shown_at(d, 5) == 0x804000
+        d.layers[1].blend = .Normal
+        d.groups[0].blend = .Multiply
+        let cam = retina.Camera { scale: 1.0, ox: 0.0, oy: 0.0 }
+        let old = d.clone()
+        d.groups[0].blend = .Screen
+        assert retina.changed(old, d, cam) is .Some(c) && !c.is_empty()
+        // Taken apart, each layer blends for itself.
+        old.ungroup(g)
+        assert old.layers[1].blend == .Multiply && shown_at(old, 5) == 0x804000
+    }
+}
+
+test "see-through layers in a blending group mix with each other first" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let d = retina.Doc.new(20.0, 10.0)
+        for c in [0xff0000u32, 0x0000ff] { let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "s", w: 20.0, h: 10.0, opacity: 0.5, fill: retina.Fill { a: c } }) }
+        let plain = shown_at(d, 5)
+        let _ = d.group([1, 2])
+        // Darkening white changes nothing about how a color looks on it.
+        d.groups[0].blend = .Darken
+        let got = shown_at(d, 5)
+        for n in [0u32, 8, 16] { let (p, q) = ((plain >> n) & 255, (got >> n) & 255); assert std.num.max(p, q) - std.num.min(p, q) <= 1 }
+    }
+}
+
+test "a choice of layers shares a mode, and a group in it counts as one" {
+    let d = tinted()
+    assert d.blend_of([1, 2], false) is .None && d.blend_of([2], false) == .Some(.Multiply)
+    let _ = d.add(retina.Layer { id: 0, kind: .Rect, name: "third" })
+    let _ = d.group([1, 2])
+    d.set_blend([1, 2, 3], false, .Screen)
+    assert d.groups[0].blend == .Screen && d.layers[2].blend == .Screen && d.layers[0].blend == .Normal && d.layers[1].blend == .Multiply
+    assert d.blend_of([1, 2, 3], false) == .Some(.Screen)
+    d.set_blend([1], false, .Hue)
+    assert d.layers[0].blend == .Hue && d.groups[0].blend == .Screen
+}
+
+test "designs saved before blend modes still open" {
+    let d = tinted()
+    d.layers[1].blend = .Normal
+    let _ = d.group([1, 2])
+    let old = std.json.encode(d)
+    let n = old.find("\"blend\":") ?? 0
+    let end = old[n..].find(",") ?? 0
+    old = old.replace(old[n..n + end + 1].clone(), "").replace(",\"blend\":\"Normal\"", "")
+    assert n > 0 && !old.contains("blend")
+    try { assert std.json.decode<retina.Doc>(old)? == d } catch { _ => { assert false } }
+}

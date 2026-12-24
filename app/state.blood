@@ -25,7 +25,7 @@ pub enum Grab {
 }
 
 @derive(Copy, Eq)
-pub enum Panel { None, Export, Sizes }
+pub enum Panel { None, Export, Sizes, Blend }
 
 /// A number the inspector can scrub.
 @derive(Copy, Eq)
@@ -64,6 +64,10 @@ pub enum Msg {
     Select(u64)
     ToggleHidden(u64)
     SelectAll, Group, Ungroup
+    /// Opens the list of blend modes beside the control at this height.
+    OpenBlend(f32)
+    TryBlend(Option<retina.Blend>)
+    SetBlend(retina.Blend)
     GroupName(str)
     Fold(u64)
     RowDown { id: u64, y: f32, shift: bool, more: bool }
@@ -186,6 +190,9 @@ pub struct App {
     pub folded: Vec<u64> = []
     pub anchor: u64 = 0
     pub carry: Option<retina.Carry> = .None
+    /// A blend mode shown on the page but not chosen, and where its list opens.
+    pub trying: Option<retina.Blend> = .None
+    pub blend_y: f32 = 0.0
     /// The curves editor is open, and which curve it shows.
     pub curves: bool = false
     pub channel: u64 = 0
@@ -808,13 +815,18 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
     let hand_back = match m {
         .Undo | .Redo | .Delete | .Duplicate | .Reorder(_) | .AddRect | .AddEllipse | .AddImage | .AddSolid | .Shape(_) | .Made(_) | .ToggleHidden(_) | .Paint(_) | .PaintSecond(_)
         | .Gradient(_) | .Look(_) | .Font(_) | .AlignText(_) | .ToggleHistory | .ToggleLayers | .Visit { .. } | .Fork | .Export(_) | .AskAi | .CancelAi | .RetryAi | .DismissAi | .Compare(_)
-        | .SelectAll | .Group | .Ungroup | .Fold(_) | .RowUp(_) | .ToggleCurves | .CurveUp | .CurveReset | .CurveChannel(_) => true
+        | .SelectAll | .Group | .Ungroup | .Fold(_) | .RowUp(_) | .ToggleCurves | .CurveUp | .CurveReset | .CurveChannel(_) | .OpenBlend(_) | .SetBlend(_) => true
         .Scrub { knob: _, value: _, done } => done
         _ => false
     }
     // Typing 3D words saves one version when it pauses or something else is done, not one per letter.
     let quiet = match m { .SolidText(_) | .GroupName(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) => true, _ => false }
     if a.retyped && !quiet { a.commit(a.retyped_what.clone(), mut c) }
+    // Doing anything else puts the list of blend modes away.
+    if a.panel is .Blend {
+        let stays = match m { .OpenBlend(_) | .TryBlend(_) | .SetBlend(_) | .Key { .. } | .Escape | .Wheel { .. } | .ZoomFit | .ZoomIn | .ZoomOut => true, _ => quiet }
+        if !stays { a.panel = .None; a.trying = .None }
+    }
     if a.crop is .Some(_) {
         let .Some(rest) = a.crop_message(move m, mut c) else { return move c }
         m = move rest
@@ -875,7 +887,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         }
         .Escape => {
             if a.caret is .Some(_) { finish_text(mut a, mut c) }
-            else if !(a.panel is .None) { a.panel = .None }
+            else if !(a.panel is .None) { a.panel = .None; a.trying = .None }
             else if a.reframing { a.reframing = false }
             // Out of a group first, then away from it.
             else if a.current() is .Some(i) && a.doc.layers[i].group != 0 { a.pick_group(a.doc.layers[i].group) }
@@ -975,6 +987,13 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         }
         .Group => { if a.editing() { finish_text(mut a, mut c); a.group_chosen(mut c) } }
         .Ungroup => { if a.editing() { finish_text(mut a, mut c); a.ungroup_chosen(mut c) } }
+        .OpenBlend(y) => {
+            a.trying = .None
+            a.panel = if a.panel is .Blend { .None } else { .Blend }
+            a.blend_y = y
+        }
+        .TryBlend(b) => { if a.panel is .Blend { a.trying = b } }
+        .SetBlend(b) => a.pick_blend(b, mut c)
         .GroupName(t) => {
             if a.chosen_group() is .Some(g) {
                 a.doc.groups[g].name = t
@@ -1207,6 +1226,15 @@ priv fn stage_key(mut a: retina.App, key: ui.KeyIn, mods: ui.Mods, repeat: bool,
     if a.caret is .Some(_) {
         let _ = text_key(mut a, key, mut c)
         return
+    }
+    if a.panel is .Blend {
+        match key {
+            .Up => { a.step_blend(false); return }
+            .Down => { a.step_blend(true); return }
+            .Enter => { a.pick_blend(a.trying ?? a.blend() ?? .Normal, mut c); return }
+            .Escape => {}
+            _ => { a.panel = .None; a.trying = .None }
+        }
     }
     let step: f32 = if mods.shift { 10.0 } else { 1.0 }
     let (dx, dy) = match key {

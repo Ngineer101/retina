@@ -34,7 +34,10 @@ pub struct Crop {
 
 /// The document on the canvas: the design, or the whole photo while cropping.
 pub fn App.shown(a: retina.App) -> retina.Doc {
-    match a.crop { .Some(k) => k.doc.clone(), .None => a.doc.clone() }
+    if a.crop is .Some(k) { return k.doc.clone() }
+    let d = a.doc.clone()
+    if a.trying is .Some(b) { d.set_blend(a.chosen(), a.sel == 0, b) }
+    d
 }
 
 pub fn App.shown_size(a: retina.App) -> (f32, f32) {

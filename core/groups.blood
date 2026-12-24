@@ -9,6 +9,8 @@ pub struct Group {
     pub name: str
     pub hidden: bool = false
     pub opacity: f32 = 1.0
+    /// Anything but `.Normal` makes one picture of its layers first.
+    pub blend: retina.Blend = .Normal
 }
 
 /// A row of the layer list: a layer, or the heading of a group with its layers under it.
@@ -137,13 +139,14 @@ pub fn Doc.group(mut d: retina.Doc, ids: Vec<u64>) -> u64 {
     id
 }
 
-/// Gives the layers of `ids` in a group its opacity and whether it is hidden, as they leave it.
+/// Gives the layers of `ids` in a group its opacity, its blend mode and whether it is hidden, as they leave it.
 priv fn Doc.bake(mut d: retina.Doc, group: u64, ids: Vec<u64>) {
     let .Some(g) = d.group_at(group) else { return }
-    let (o, hidden) = (d.groups[g].opacity, d.groups[g].hidden)
+    let (o, hidden, blend) = (d.groups[g].opacity, d.groups[g].hidden, d.groups[g].blend)
     for i in 0..d.layers.len() {
         if d.layers[i].group != group || !ids.contains(d.layers[i].id) { continue }
         d.layers[i].opacity *= o
+        if d.layers[i].blend == .Normal { d.layers[i].blend = blend }
         d.layers[i].hidden = d.layers[i].hidden || hidden
     }
 }

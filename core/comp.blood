@@ -158,9 +158,11 @@ priv struct Ready {
     curve: Vec<u8>
     sat: f32
     vignette: f32
-    /// The group it is in and how opaque that is.
+    blend: retina.Blend
+    /// The group it is in, how opaque that is and how it mixes.
     group: u64
     veil: f32
+    over: retina.Blend
 }
 
 @derive(Copy)
@@ -280,7 +282,7 @@ priv fn ready(l: retina.Layer, assets: retina.Assets, cam: retina.Camera, bounds
         alpha: std.f32.clamp(l.opacity, 0.0, 1.0), shadow: shadow_reach(l) * cam.scale
         fill: paint_of(l.fill, hw, hh), mask: .None
         pic: 0, level: 0, su: 0.0, sv: 0.0, uy: 0.0, vx: 0.0, tu: 0.0, tv: 0.0
-        graded: false, curve: [], sat: 1.0, vignette: 0.0, group: l.group, veil: 1.0
+        graded: false, curve: [], sat: 1.0, vignette: 0.0, blend: l.blend, group: l.group, veil: 1.0, over: .Normal
     }
     match l.kind {
         .Text => {
@@ -344,6 +346,29 @@ priv fn mix8(mut px: u8, c: f32, a: f32) {
     px = (d + (c - d) * a + 0.5).to_u8()
 }
 
+/// Puts a colour on the pixel at `i`, covering it by `a`.
+@inline(always)
+priv fn lay(mut out: [u8], i: u64, r: f32, g: f32, b: f32, a: f32, blend: retina.Blend, apart: bool) {
+    if apart || !(blend is .Normal) { lay_blended(mut out, i, r, g, b, a, blend); return }
+    mix8(mut out[i], r, a)
+    mix8(mut out[i + 1], g, a)
+    mix8(mut out[i + 2], b, a)
+}
+
+/// The same for a pixel that may be see-through itself: the less there is under the colour, the less it blends.
+priv fn lay_blended(mut out: [u8], i: u64, r: f32, g: f32, b: f32, a: f32, blend: retina.Blend) {
+    let under = out[i + 3].to_f32() * 0.003921569
+    let all = a + under * (1.0 - a)
+    if all <= 0.0 { return }
+    let (dr, dg, db) = (out[i].to_f32(), out[i + 1].to_f32(), out[i + 2].to_f32())
+    let (mr, mg, mb) = if under > 0.0 && !(blend is .Normal) { blend.mix(dr, dg, db, r, g, b) } else { (r, g, b) }
+    let t = a / all
+    mix8(mut out[i], r + (mr - r) * under, t)
+    mix8(mut out[i + 1], g + (mg - g) * under, t)
+    mix8(mut out[i + 2], b + (mb - b) * under, t)
+    out[i + 3] = (all * 255.0 + 0.5).to_u8()
+}
+
 /// Draws rows `y0..` of the frame into `out`, which starts at pixel `(bounds.x0, y0)`.
 priv fn band(layers: [Ready], assets: retina.Assets, bg: Paint, page: retina.Clip, bcx: f32, bcy: f32, bounds: retina.Clip, y0: i64, mut out: [u8]) {
     let w = (bounds.x1 - bounds.x0).to_u64()
@@ -372,17 +397,36 @@ priv fn band(layers: [Ready], assets: retina.Assets, bg: Paint, page: retina.Cli
     let under: Vec<u8> = []
     let li: u64 = 0
     while li < layers.len() {
-        // A faded group fades as one picture: drawn solid, then mixed with what was there before.
         let end = li + 1
-        let veil = layers[li].veil
+        let (veil, over) = (layers[li].veil, layers[li].over)
+        let whole_group = veil < 1.0 || !(over is .Normal)
+        if whole_group { while end < layers.len() && layers[end].group == layers[li].group { end += 1 } }
+        if !(over is .Normal) {
+            // A group that blends is a picture of its own first, clear where it has nothing.
+            under = Vec.filled<u8>(out.len(), 0)
+            let area = retina.Clip { x0: 0, y0: 0, x1: 0, y1: 0 }
+            while li < end {
+                let c = layers[li].clip.meet(whole).meet(page)
+                if !c.is_empty() { draw_layer(layers[li], assets, c, bounds.x0, y0, w, true, mut under.view_of_mut()); area = area.join(c) }
+                li += 1
+            }
+            for y in area.y0..area.y1 {
+                let k = ((y - y0).to_u64() * w + (area.x0 - bounds.x0).to_u64()) * 4
+                for _x in area.x0..area.x1 {
+                    if under[k + 3] != 0 { lay_blended(mut out, k, under[k].to_f32(), under[k + 1].to_f32(), under[k + 2].to_f32(), under[k + 3].to_f32() * 0.003921569 * veil, over) }
+                    k += 4
+                }
+            }
+            continue
+        }
+        // A faded group fades as one picture: drawn solid, then mixed with what was there before.
         if veil < 1.0 {
-            while end < layers.len() && layers[end].group == layers[li].group { end += 1 }
             if under.len() != out.len() { under = Vec.filled<u8>(out.len(), 0) }
             std.buf.copy_from_slice(mut under.items, 0, out, 0, out.len())
         }
         while li < end {
             let c = layers[li].clip.meet(whole).meet(page)
-            if !c.is_empty() { draw_layer(layers[li], assets, c, bounds.x0, y0, w, mut out) }
+            if !c.is_empty() { draw_layer(layers[li], assets, c, bounds.x0, y0, w, false, mut out) }
             li += 1
         }
         if veil < 1.0 { for k in 0..out.len() { if out[k] != under[k] { out[k] = (under[k].to_f32() + (out[k].to_f32() - under[k].to_f32()) * veil + 0.5).to_u8() } } }
@@ -392,7 +436,8 @@ priv fn band(layers: [Ready], assets: retina.Assets, bg: Paint, page: retina.Cli
 @inline(always)
 priv fn ramp(p: Paint, lx: f32, ly: f32) -> f32 { std.f32.clamp(0.5 + lx * p.dx + ly * p.dy, 0.0, 1.0) }
 
-priv fn draw_layer(l: Ready, assets: retina.Assets, c: retina.Clip, ox: i64, oy: i64, w: u64, mut out: [u8]) {
+/// `apart` when `out` is a group's own picture, which starts clear, and not the page.
+priv fn draw_layer(l: Ready, assets: retina.Assets, c: retina.Clip, ox: i64, oy: i64, w: u64, apart: bool, mut out: [u8]) {
     let is_image = l.kind is .Image
     let is_oval = l.kind is .Ellipse
     let drop = l.shadow * 0.45
@@ -410,9 +455,7 @@ priv fn draw_layer(l: Ready, assets: retina.Assets, c: retina.Clip, ox: i64, oy:
                 if cov == 0 { continue }
                 let a = cov.to_f32() * 0.003921569 * l.alpha
                 let t = if l.fill.gradient { ramp(l.fill, lx, ly) } else { 0.0 }
-                mix8(mut out[i], l.fill.r + (l.fill.r2 - l.fill.r) * t, a)
-                mix8(mut out[i + 1], l.fill.g + (l.fill.g2 - l.fill.g) * t, a)
-                mix8(mut out[i + 2], l.fill.b + (l.fill.b2 - l.fill.b) * t, a)
+                lay(mut out, i, l.fill.r + (l.fill.r2 - l.fill.r) * t, l.fill.g + (l.fill.g2 - l.fill.g) * t, l.fill.b + (l.fill.b2 - l.fill.b) * t, a, l.blend, apart)
                 continue
             }
             let dist = if is_oval { ellipse_dist(lx, ly, l.hw, l.hh) } else { box_dist(lx, ly, l.hw, l.hh, l.radius) }
@@ -424,9 +467,8 @@ priv fn draw_layer(l: Ready, assets: retina.Assets, c: retina.Clip, ox: i64, oy:
                 let sd = if is_oval { ellipse_dist(sx, sy, l.hw, l.hh) } else { box_dist(sx, sy, l.hw, l.hh, l.radius + l.shadow * 0.3) }
                 let q = 1.0 - std.f32.smoothstep(0.0 - l.shadow, l.shadow, sd)
                 let sa = q * q * 0.42 * l.alpha
-                mix8(mut out[i], 10.0, sa)
-                mix8(mut out[i + 1], 12.0, sa)
-                mix8(mut out[i + 2], 20.0, sa)
+                // A shadow is a shadow, however the layer that casts it blends.
+                lay(mut out, i, 10.0, 12.0, 20.0, sa, .Normal, apart)
             }
             if cov <= 0.0 { continue }
             let a = cov * l.alpha
@@ -445,15 +487,10 @@ priv fn draw_layer(l: Ready, assets: retina.Assets, c: retina.Clip, ox: i64, oy:
                     g = std.f32.clamp((luma + (g - luma) * l.sat) * shade, 0.0, 255.0)
                     b = std.f32.clamp((luma + (b - luma) * l.sat) * shade, 0.0, 255.0)
                 }
-                let ia = a * pa
-                mix8(mut out[i], r, ia)
-                mix8(mut out[i + 1], g, ia)
-                mix8(mut out[i + 2], b, ia)
+                lay(mut out, i, r, g, b, a * pa, l.blend, apart)
             } else {
                 let t = if l.fill.gradient { ramp(l.fill, lx, ly) } else { 0.0 }
-                mix8(mut out[i], l.fill.r + (l.fill.r2 - l.fill.r) * t, a)
-                mix8(mut out[i + 1], l.fill.g + (l.fill.g2 - l.fill.g) * t, a)
-                mix8(mut out[i + 2], l.fill.b + (l.fill.b2 - l.fill.b) * t, a)
+                lay(mut out, i, l.fill.r + (l.fill.r2 - l.fill.r) * t, l.fill.g + (l.fill.g2 - l.fill.g) * t, l.fill.b + (l.fill.b2 - l.fill.b) * t, a, l.blend, apart)
             }
         }
     }
@@ -514,7 +551,7 @@ pub fn render(doc: retina.Doc, assets: retina.Assets, cam: retina.Camera, bounds
     for i in 0..doc.layers.len() {
         let veil = doc.group_opacity(i)
         if veil <= 0.0 || doc.is_hidden(i) { continue }
-        if ready(doc.layers[i], assets, cam, bounds) is .Some(r) { r.veil = veil; layers.push(move r) }
+        if ready(doc.layers[i], assets, cam, bounds) is .Some(r) { r.veil = veil; r.over = doc.group_blend(i); layers.push(move r) }
     }
     let page = retina.Clip {
         x0: std.f32.round(cam.ox).to_i64(), y0: std.f32.round(cam.oy).to_i64()
@@ -535,7 +572,7 @@ pub fn changed(old: retina.Doc, new: retina.Doc, cam: retina.Camera) -> Option<r
     if old.w != new.w || old.h != new.h || !(old.bg == new.bg) || old.layers.len() != new.layers.len() { return .None }
     let out = retina.Clip { x0: 0, y0: 0, x1: 0, y1: 0 }
     for i in 0..new.layers.len() {
-        if old.layers[i] == new.layers[i] && old.is_hidden(i) == new.is_hidden(i) && old.group_opacity(i) == new.group_opacity(i) { continue }
+        if old.layers[i] == new.layers[i] && old.is_hidden(i) == new.is_hidden(i) && old.group_opacity(i) == new.group_opacity(i) && old.group_blend(i) == new.group_blend(i) { continue }
         out = out.join(retina.layer_clip(old.layers[i], cam)).join(retina.layer_clip(new.layers[i], cam))
     }
     .Some(out)

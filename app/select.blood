@@ -487,6 +487,7 @@ pub fn many_controls(a: retina.App, mut v: ui.View<retina.Msg>) {
         tool(mut v, "copy", "Duplicate", .Copy, 26.0, false, true, .Duplicate)
         tool(mut v, "trash", "Delete", .Trash, 26.0, false, true, .Delete)
     }
+    blend_row(a, mut v)
     if group is .Some(g) {
         scrub(mut v, retina.Layer { id: 0, kind: .Rect, name: "", opacity: a.doc.groups[g].opacity }, .Opacity, 0.0, 1.0)
         choice(mut v, "ungroup", "Ungroup", false, .Fill, .Ungroup)

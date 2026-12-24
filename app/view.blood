@@ -267,6 +267,7 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
     if a.history { film(a, mut v) }
     tools(a, mut v)
     top_bar(a, mut v)
+    if a.panel is .Blend && !a.ai { blend_list(a, mut v) }
 }
 
 /// Selection, handles, guides and the caret, drawn over the artwork at full sharpness.
@@ -497,6 +498,7 @@ priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
                         }
                     }
                     if !(l.kind is .Text) && l.solid is .None { scrub(mut v, l, .Shadow, 0.0, 1.0) }
+                    blend_row(a, mut v)
                     scrub(mut v, l, .Opacity, 0.0, 1.0)
                 }
             }

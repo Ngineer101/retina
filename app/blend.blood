@@ -1,0 +1,116 @@
+/// The list of blend modes, which shows each on the page as the pointer passes over it.
+namespace retina
+
+const LINE: f32 = 26.0
+const BREAK: f32 = 9.0
+const EDGE: f32 = 6.0
+
+/// Where each family of modes begins.
+priv fn begins(i: u64) -> bool { i == 1 || i == 4 || i == 7 || i == 10 || i == 12 }
+
+priv fn line_top(i: u64) -> f32 {
+    let y = i.to_f32() * LINE
+    for f in 0..i + 1 { if begins(f) { y += BREAK } }
+    y
+}
+
+/// The mode at a height in the list; a gap belongs to nothing.
+priv fn line_at(y: f32) -> Option<retina.Blend> {
+    let all = retina.blends()
+    for i in 0..all.len() { if y >= line_top(i) && y < line_top(i) + LINE { return .Some(all[i]) } }
+    .None
+}
+
+/// The mode of what is chosen, `.None` when that differs.
+pub fn App.blend(a: retina.App) -> Option<retina.Blend> { a.doc.blend_of(a.chosen(), a.sel == 0) }
+
+/// Shows a mode without choosing it. Up and down step through the list from where it is.
+pub fn App.step_blend(mut a: retina.App, down: bool) {
+    let all = retina.blends()
+    let now = if a.trying is .Some(b) { b } else { a.blend() ?? .Normal }
+    let at: u64 = 0
+    for i in 0..all.len() { if all[i] == now { at = i } }
+    a.trying = .Some(all[if down { std.num.min(at + 1, all.len() - 1) } else if at > 0 { at - 1 } else { 0 }])
+}
+
+pub fn App.pick_blend(mut a: retina.App, b: retina.Blend, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    a.panel = .None
+    a.trying = .None
+    let ids = a.chosen()
+    if ids.is_empty() || a.blend() == .Some(b) { return }
+    a.doc.set_blend(ids, a.sel == 0, b)
+    a.commit("${b.label()} blend", mut c)
+}
+
+/// The control that opens the list, made like the values around it.
+pub fn blend_row(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let now: Option<retina.Blend> = if a.trying is .Some(b) { .Some(b) } else { a.blend() }
+    let open = a.panel is .Blend
+    let shown = match now { .Some(b) => b.label(), .None => "Mixed" }
+    let s = v.style(ui.Style { radius: 9.0, corners: .Squircle, bg: .Some(wash(if open { 0.09 } else { 0.045 })), hover_bg: .Some(wash(if open { 0.09 } else { 0.07 })), pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+    v.row("blend", ui.Box { style: s, w: fixed(PANEL_W), h: fixed(28.0), align: .Center, gap: 5.0 }) { mut v =>
+        v.describe(0, "Blend mode $shown")
+        let n = type_of(mut v, 12.0, false, INK)
+        v.text("name", "Blend", n)
+        v.space()
+        let q = type_of(mut v, 12.0, true, if now == .Some(.Normal) { SOFT } else { INK })
+        v.text("value", shown, q)
+        icon(mut v, "more", .Open, 11.0, ink(SOFT))
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => .Take
+            .Up { .. } => if e.x >= 0.0 && e.y >= 0.0 && e.x <= e.rect.w && e.y <= e.rect.h { .Send(.OpenBlend(e.rect.y)) } else { .Take }
+            _ => .Pass
+        }
+    }
+}
+
+/// Opens beside the panel with the current mode level with the control, so the pointer has the least way to go.
+pub fn blend_list(a: retina.App, mut v: ui.View<retina.Msg>) {
+    let all = retina.blends()
+    let now = a.blend()
+    let at: u64 = 0
+    for i in 0..all.len() { if now == .Some(all[i]) { at = i } }
+    let tall = line_top(all.len() - 1) + LINE
+    let room = std.f32.max(v.vh - 84.0, LINE * 4.0)
+    let high = std.f32.min(tall + EDGE * 2.0, room)
+    let top = std.f32.clamp(a.blend_y + 1.0 - EDGE - line_top(at), 70.0, std.f32.max(v.vh - 14.0 - high, 70.0))
+    v.col("blends-at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top, right: PANEL_W + 48.0, bottom: 0.0 } }) { mut v =>
+        let s = card(mut v, EDGE, 14.0)
+        v.col("blends", ui.Box { style: s, w: fixed(164.0), h: .Hug }) { mut v =>
+            v.scroll("scroll", ui.Box { w: .Fill, h: .Hug, max_h: high - EDGE * 2.0 }) { mut v =>
+                v.col("list", ui.Box { w: .Fill, h: fixed(tall) }) { mut v =>
+                    for i in 0..all.len() {
+                        if begins(i) {
+                            v.col_at("break", i, ui.Box { w: .Fill, h: fixed(BREAK), justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                let r = v.style(ui.Style { bg: .Some(wash(0.08)) })
+                                v.rect("rule", ui.Box { style: r, w: .Fill, h: fixed(1.0) })
+                            }
+                        }
+                        let on = now == .Some(all[i])
+                        let lit = a.trying == .Some(all[i])
+                        let r = v.style(ui.Style { radius: 7.0, corners: .Squircle, bg: if lit { .Some(wash(0.09)) } else { .None }, pad: ui.Insets { left: 9.0, top: 0.0, right: 8.0, bottom: 0.0 }, transition: .Snap })
+                        v.row_at("mode", i, ui.Box { style: r, w: .Fill, h: fixed(LINE), align: .Center }) { mut v =>
+                            let t = type_of(mut v, 12.5, on, INK)
+                            v.text("name", all[i].label(), t)
+                            v.space()
+                            if on { icon(mut v, "on", .Check, 13.0, ink(BLUE)) }
+                        }
+                    }
+                }
+                v.on_input { move e =>
+                    let mode: Option<retina.Blend> = if e.x >= 0.0 && e.x <= e.rect.w { line_at(e.y) } else { .None }
+                    match e.kind {
+                        .Down { .. } => .Take
+                        .Move => if mode == a.trying { .Take } else { .Send(.TryBlend(mode)) }
+                        .Up { .. } => match mode { .Some(b) => .Send(.SetBlend(b)), .None => .Take }
+                        .Leave | .Cancel => .Send(.TryBlend(.None))
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+        solid(mut v)
+    }
+}

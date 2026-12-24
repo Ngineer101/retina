@@ -42,6 +42,7 @@ pub struct Layer {
     pub h: f32 = 100.0
     pub rot: f32 = 0.0
     pub opacity: f32 = 1.0
+    pub blend: retina.Blend = .Normal
     pub hidden: bool = false
     pub locked: bool = false
     /// The group it is in, or 0.

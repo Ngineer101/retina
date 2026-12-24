@@ -85,6 +85,12 @@ Select two or more layers and press `Cmd-G`. A group moves, resizes, turns, fade
 
 In the layer list (`L`), drag layers to reorder them, or in and out of a group. Shift-click selects a range and Cmd-click adds one.
 
+## Blend modes
+
+**Blend**, above Opacity, sets how a layer or a group mixes with what is under it: Multiply for shadows and textures, Screen for light, Overlay for contrast, and so on. Move over the list, or press Up and Down, to see each one on the page; click or press Return to keep it, or Escape to leave things as they were.
+
+A group set to Normal lets its layers blend with the page. Any other mode blends the group as one picture.
+
 ## Curves
 
 Select a photo and open **Curves**, under Light. Drag the line to brighten or darken that part of the light, for all colors or for red, green or blue alone. The photo's histogram is drawn behind it. To remove a point, double-click it or drag it out of the graph.

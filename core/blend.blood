@@ -1,0 +1,142 @@
+/// Blend modes: how a layer's colours mix with what is under it. The formulas are the ones of the
+/// W3C compositing standard, so designs look as they do elsewhere.
+namespace retina
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Blend {
+    Normal
+    Darken, Multiply, ColorBurn
+    Lighten, Screen, ColorDodge
+    Overlay, SoftLight, HardLight
+    Difference, Exclusion
+    Hue, Saturation, Color, Luminosity
+}
+
+/// Every mode in the order they are listed.
+pub fn blends() -> Vec<retina.Blend> {
+    [.Normal, .Darken, .Multiply, .ColorBurn, .Lighten, .Screen, .ColorDodge, .Overlay, .SoftLight, .HardLight, .Difference, .Exclusion, .Hue, .Saturation, .Color, .Luminosity]
+}
+
+pub fn Blend.label(b: retina.Blend) -> str {
+    match b {
+        .Normal => "Normal", .Darken => "Darken", .Multiply => "Multiply", .ColorBurn => "Color burn", .Lighten => "Lighten", .Screen => "Screen"
+        .ColorDodge => "Color dodge", .Overlay => "Overlay", .SoftLight => "Soft light", .HardLight => "Hard light", .Difference => "Difference", .Exclusion => "Exclusion"
+        .Hue => "Hue", .Saturation => "Saturation", .Color => "Color", .Luminosity => "Luminosity"
+    }
+}
+
+/// Mixes the colour `s` of a layer with `d` under it, 0 to 255 each.
+pub fn Blend.mix(b: retina.Blend, dr: f32, dg: f32, db: f32, sr: f32, sg: f32, sb: f32) -> (f32, f32, f32) {
+    let k: f32 = 0.003921569
+    let (cr, cg, cb) = (dr * k, dg * k, db * k)
+    let (r, g, u) = (sr * k, sg * k, sb * k)
+    let (x, y, z) = match b {
+        .Hue => with_lum(with_sat(r, g, u, sat_of(cr, cg, cb)), lum(cr, cg, cb))
+        .Saturation => with_lum(with_sat(cr, cg, cb, sat_of(r, g, u)), lum(cr, cg, cb))
+        .Color => with_lum((r, g, u), lum(cr, cg, cb))
+        .Luminosity => with_lum((cr, cg, cb), lum(r, g, u))
+        _ => (one(b, cr, r), one(b, cg, g), one(b, cb, u))
+    }
+    (std.f32.clamp(x, 0.0, 1.0) * 255.0, std.f32.clamp(y, 0.0, 1.0) * 255.0, std.f32.clamp(z, 0.0, 1.0) * 255.0)
+}
+
+/// The modes that treat red, green and blue apart: `d` under `s`.
+priv fn one(b: retina.Blend, d: f32, s: f32) -> f32 {
+    match b {
+        .Darken => if d < s { d } else { s }
+        .Multiply => d * s
+        .ColorBurn => if d >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.f32.min((1.0 - d) / s, 1.0) }
+        .Lighten => if d > s { d } else { s }
+        .Screen => d + s - d * s
+        .ColorDodge => if d <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.f32.min(d / (1.0 - s), 1.0) }
+        .Overlay => hard(s, d)
+        .HardLight => hard(d, s)
+        .SoftLight => {
+            if s <= 0.5 { d - (1.0 - 2.0 * s) * d * (1.0 - d) } else {
+                let e = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { std.f32.sqrt(d) }
+                d + (2.0 * s - 1.0) * (e - d)
+            }
+        }
+        .Difference => std.f32.abs(d - s)
+        .Exclusion => d + s - 2.0 * d * s
+        _ => s
+    }
+}
+
+@inline(always)
+priv fn hard(d: f32, s: f32) -> f32 { if s <= 0.5 { d * 2.0 * s } else { d + (2.0 * s - 1.0) - d * (2.0 * s - 1.0) } }
+
+@inline(always)
+priv fn lum(r: f32, g: f32, b: f32) -> f32 { r * 0.3 + g * 0.59 + b * 0.11 }
+
+priv fn sat_of(r: f32, g: f32, b: f32) -> f32 { std.f32.max(r, std.f32.max(g, b)) - std.f32.min(r, std.f32.min(g, b)) }
+
+priv fn with_sat(r: f32, g: f32, b: f32, s: f32) -> (f32, f32, f32) {
+    let lo = std.f32.min(r, std.f32.min(g, b))
+    let span = std.f32.max(r, std.f32.max(g, b)) - lo
+    if span <= 0.0 { return (0.0, 0.0, 0.0) }
+    let k = s / span
+    ((r - lo) * k, (g - lo) * k, (b - lo) * k)
+}
+
+/// The colour with its lightness changed, pulled towards grey only as far as it takes to fit.
+priv fn with_lum(c: (f32, f32, f32), l: f32) -> (f32, f32, f32) {
+    let (r, g, b) = c
+    let by = l - lum(r, g, b)
+    r += by
+    g += by
+    b += by
+    let lo = std.f32.min(r, std.f32.min(g, b))
+    let hi = std.f32.max(r, std.f32.max(g, b))
+    if lo < 0.0 {
+        let k = l / (l - lo)
+        r = l + (r - l) * k
+        g = l + (g - l) * k
+        b = l + (b - l) * k
+    }
+    if hi > 1.0 {
+        let k = (1.0 - l) / (hi - l)
+        r = l + (r - l) * k
+        g = l + (g - l) * k
+        b = l + (b - l) * k
+    }
+    (r, g, b)
+}
+
+/// How the group of the layer at `i` mixes, or `.Normal` for a layer on its own.
+pub fn Doc.group_blend(d: retina.Doc, i: u64) -> retina.Blend {
+    match d.group_at(d.layers[i].group) { .Some(g) => d.groups[g].blend, .None => .Normal }
+}
+
+/// The groups that are in `ids` with all their layers; those count as one thing.
+priv fn whole_in(d: retina.Doc, ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if ids.len() < 2 && d.whole_group(ids) is .Some(_) { return out }
+    for g in d.groups {
+        let all = true
+        for id in d.members(g.id) { if !ids.contains(id) { all = false } }
+        if all { out.push(g.id) }
+    }
+    out
+}
+
+/// The mode that some layers and groups share, or `.None` when they differ. `group` says that a
+/// single layer stands for the group it is alone in.
+pub fn Doc.blend_of(d: retina.Doc, ids: Vec<u64>, group: bool) -> Option<retina.Blend> {
+    let whole: Vec<u64> = if group && d.whole_group(ids) is .Some(g) { [g] } else { whole_in(d, ids) }
+    let out: Option<retina.Blend> = .None
+    for l in d.layers {
+        if !ids.contains(l.id) { continue }
+        let b = l.blend
+        if whole.contains(l.group) && d.group_at(l.group) is .Some(g) { b = d.groups[g].blend }
+        if out is .Some(o) && o != b { return .None }
+        out = .Some(b)
+    }
+    out
+}
+
+pub fn Doc.set_blend(mut d: retina.Doc, ids: Vec<u64>, group: bool, b: retina.Blend) {
+    let whole: Vec<u64> = if group && d.whole_group(ids) is .Some(g) { [g] } else { whole_in(d, ids) }
+    for i in 0..d.groups.len() { if whole.contains(d.groups[i].id) { d.groups[i].blend = b } }
+    for i in 0..d.layers.len() { if ids.contains(d.layers[i].id) && !whole.contains(d.layers[i].group) { d.layers[i].blend = b } }
+}
