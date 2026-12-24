@@ -13,6 +13,7 @@ pub struct Picture {
 pub struct Assets {
     pub faces: Vec<retina.Face>
     pub pictures: Vec<retina.Picture>
+    pub stencils: Vec<retina.Stencil> = []
 }
 
 /// Maps the artboard to device pixels: `px = x * scale + ox`.
@@ -159,6 +160,7 @@ priv struct Ready {
     sat: f32
     vignette: f32
     blend: retina.Blend
+    cut: retina.Cut
     /// The group it is in, how opaque that is and how it mixes.
     group: u64
     veil: f32
@@ -282,7 +284,7 @@ priv fn ready(l: retina.Layer, assets: retina.Assets, cam: retina.Camera, bounds
         alpha: std.f32.clamp(l.opacity, 0.0, 1.0), shadow: shadow_reach(l) * cam.scale
         fill: paint_of(l.fill, hw, hh), mask: .None
         pic: 0, level: 0, su: 0.0, sv: 0.0, uy: 0.0, vx: 0.0, tu: 0.0, tv: 0.0
-        graded: false, curve: [], sat: 1.0, vignette: 0.0, blend: l.blend, group: l.group, veil: 1.0, over: .Normal
+        graded: false, curve: [], sat: 1.0, vignette: 0.0, blend: l.blend, cut: retina.cut_of(l, assets, cam.scale), group: l.group, veil: 1.0, over: .Normal
     }
     match l.kind {
         .Text => {
@@ -454,24 +456,27 @@ priv fn draw_layer(l: Ready, assets: retina.Assets, c: retina.Clip, ox: i64, oy:
                 let cov = m.px[(y - m.y).to_u64() * m.w + (x - m.x).to_u64()]
                 if cov == 0 { continue }
                 let a = cov.to_f32() * 0.003921569 * l.alpha
+                if l.cut.on { a *= l.cut.at(assets, lx, ly); if a <= 0.0 { continue } }
                 let t = if l.fill.gradient { ramp(l.fill, lx, ly) } else { 0.0 }
                 lay(mut out, i, l.fill.r + (l.fill.r2 - l.fill.r) * t, l.fill.g + (l.fill.g2 - l.fill.g) * t, l.fill.b + (l.fill.b2 - l.fill.b) * t, a, l.blend, apart)
                 continue
             }
             let dist = if is_oval { ellipse_dist(lx, ly, l.hw, l.hh) } else { box_dist(lx, ly, l.hw, l.hh, l.radius) }
             let cov = std.f32.clamp(0.5 - dist, 0.0, 1.0)
+            let alpha = l.alpha
+            if l.cut.on && (cov > 0.0 || l.shadow > 0.0) { alpha *= l.cut.at(assets, lx, ly); if alpha <= 0.0 { continue } }
             if l.shadow > 0.0 && cov < 1.0 {
                 // The light is above the page, so the shadow falls down whatever the layer's angle.
                 let sx = dx * l.cos + (dy - drop) * l.sin
                 let sy = (dy - drop) * l.cos - dx * l.sin
                 let sd = if is_oval { ellipse_dist(sx, sy, l.hw, l.hh) } else { box_dist(sx, sy, l.hw, l.hh, l.radius + l.shadow * 0.3) }
                 let q = 1.0 - std.f32.smoothstep(0.0 - l.shadow, l.shadow, sd)
-                let sa = q * q * 0.42 * l.alpha
+                let sa = q * q * 0.42 * alpha
                 // A shadow is a shadow, however the layer that casts it blends.
                 lay(mut out, i, 10.0, 12.0, 20.0, sa, .Normal, apart)
             }
             if cov <= 0.0 { continue }
-            let a = cov * l.alpha
+            let a = cov * alpha
             if is_image {
                 let (r, g, b, pa) = sample(assets.pictures[l.pic].levels[l.level], assets.pictures[l.pic].opaque, lx * l.su + ly * l.uy + l.tu, ly * l.sv - lx * l.vx + l.tv)
                 if l.graded {

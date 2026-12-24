@@ -59,6 +59,10 @@ pub struct Layer {
     pub tilt: f32 = 0.0
     pub adjust: retina.Adjust = retina.Adjust {}
     pub curves: retina.Curves = retina.Curves {}
+    /// The stencil that hides part of it, by content hash, and which part of that lies on it.
+    pub mask: str = ""
+    pub mask_at: retina.Area = retina.Area {}
+    pub fading: Option<retina.Fading> = .None
     /// Text layers.
     pub text: str = ""
     pub font: str = "Poppins SemiBold"

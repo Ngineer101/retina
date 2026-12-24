@@ -1,0 +1,200 @@
+namespace retina
+
+priv fn grey(w: u64, h: u64) -> retina.Picture {
+    let px: Vec<u8> = []
+    for _i in 0..w * h { for v in [200u8, 200, 200, 255] { px.push(v) } }
+    retina.Picture.new("p", image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px })
+}
+
+/// A photo on a black page.
+priv fn on_black(l: retina.Layer) -> retina.Doc {
+    let d = retina.Doc.new(200.0, 100.0)
+    d.bg = retina.Fill { a: 0, b: 0 }
+    let _ = d.add(l.clone())
+    d
+}
+
+priv fn red_at(img: image.Image, x: u64, y: u64) -> u8 { img.pixels[(y * img.w.to_u64() + x) * 4] }
+
+/// Hides a circle about a point of the page.
+priv fn dab(l: retina.Layer, mut assets: retina.Assets, x: f32, y: f32, b: retina.Brush) {
+    let s = retina.fresh_stencil(l, assets)
+    s.hash = "m"
+    let k = retina.Stroke.begin(s)
+    let (lx, ly) = l.to_local(x, y)
+    let o = retina.onto(l, assets, s.w, s.h)
+    k.paint(mut s, o, b, lx, ly, lx, ly)
+    assets.stencils = []
+    assets.stencils.push(move s)
+}
+
+const HARD: retina.Brush = retina.Brush { radius: 10.0, soft: 0.0, strength: 1.0, reveal: false }
+
+priv fn wide() -> retina.Layer { retina.Layer { id: 1, kind: .Image, name: "p", blob: "p", mask: "m", x: 0.0, y: 0.0, w: 200.0, h: 100.0 } }
+
+test "a fade goes from all to nothing between its points" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let assets = retina.Assets { faces: [], pictures: [grey(200, 100)] }
+        for kind in [retina.Kind.Image, retina.Kind.Rect, retina.Kind.Ellipse] {
+            let l = wide()
+            l.kind = kind
+            l.fill = retina.Fill { a: 0xc8c8c8 }
+            l.fading = .Some(retina.Fading { x0: 0.0 - 0.25, y0: 0.0, x1: 0.25, y1: 0.0 })
+            let img = retina.render_page(on_black(l), assets, 1.0)
+            assert red_at(img, 40, 50) == 200 && red_at(img, 160, 50) == 0
+            assert red_at(img, 100, 50) > 90 && red_at(img, 100, 50) < 110
+            assert red_at(img, 80, 50) > red_at(img, 120, 50)
+        }
+    }
+}
+
+test "the brush hides a circle, and revealing brings it back" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let assets = retina.Assets { faces: [], pictures: [grey(200, 100)] }
+        dab(wide(), mut assets, 60.0, 40.0, HARD)
+        let img = retina.render_page(on_black(wide()), assets, 1.0)
+        assert red_at(img, 60, 40) == 0 && red_at(img, 68, 40) == 0 && red_at(img, 60, 48) == 0
+        assert red_at(img, 72, 40) == 200 && red_at(img, 60, 53) == 200 && red_at(img, 140, 60) == 200
+        let b = HARD
+        b.reveal = true
+        b.radius = 14.0
+        let k = retina.Stroke.begin(assets.stencils[0])
+        let o = retina.onto(wide(), assets, assets.stencils[0].w, assets.stencils[0].h)
+        k.paint(mut assets.stencils[0], o, b, 0.0 - 60.0, 0.0 - 10.0, 0.0 - 20.0, 0.0 - 10.0)
+        for v in assets.stencils[0].px { assert v == 255 }
+    }
+}
+
+test "one stroke hides no more than its strength however often it passes" {
+    let assets = retina.Assets { faces: [], pictures: [grey(200, 100)] }
+    let s = retina.fresh_stencil(wide(), assets)
+    let k = retina.Stroke.begin(s)
+    let b = HARD
+    b.strength = 0.5
+    let o = retina.onto(wide(), assets, s.w, s.h)
+    for _i in 0..5u64 { k.paint(mut s, o, b, 0.0 - 30.0, 0.0, 30.0, 0.0) }
+    let least: u8 = 255
+    for v in s.px { least = std.num.min(least, v) }
+    assert least == 128
+}
+
+test "a painted mask stays on what is pictured through a crop, a zoom and a turn" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let assets = retina.Assets { faces: [], pictures: [grey(200, 100)] }
+        dab(wide(), mut assets, 60.0, 40.0, HARD)
+        let b = retina.crop_of(wide(), 200.0, 100.0)
+        b.x = 30.0
+        b.y = 20.0
+        b.w = 90.0
+        b.h = 60.0
+        let l = retina.crop_to(wide(), b, 200.0, 100.0)
+        let img = retina.render_page(on_black(l), assets, 1.0)
+        assert red_at(img, 60, 40) == 0 && red_at(img, 68, 40) == 0 && red_at(img, 72, 40) == 200
+        // Straightened, what was hidden is where that part of the photo went.
+        let t = wide()
+        t.tilt = 0.3
+        t.zoom = 1.3
+        let f = retina.fit_of(t, 200.0, 100.0)
+        let (dx, dy) = ((60.0 - f.u) * f.k, (40.0 - f.v) * f.k)
+        let x = 100.0 + dx * f.cos - dy * f.sin
+        let y = 50.0 + dx * f.sin + dy * f.cos
+        let turned = retina.render_page(on_black(t), assets, 1.0)
+        assert red_at(turned, x.to_u64(), y.to_u64()) == 0 && red_at(turned, (x + 28.0).to_u64(), y.to_u64()) == 200
+        // Painting there while it is turned lands under the brush too.
+        dab(t, mut assets, 150.0, 70.0, HARD)
+        let again = retina.render_page(on_black(t), assets, 1.0)
+        assert red_at(again, 150, 70) == 0 && red_at(again, 158, 70) == 0 && red_at(again, 150, 62) == 0 && red_at(again, 163, 70) == 200
+    }
+}
+
+test "a crop leaves a fade where it was on the page" {
+    let l = wide()
+    l.rot = 0.4
+    l.fading = .Some(retina.Fading { x0: 0.1, y0: 0.0 - 0.2, x1: 0.4, y1: 0.3 })
+    let b = retina.crop_of(l, 200.0, 100.0)
+    b.x = 50.0
+    b.w = 120.0
+    b.h = 70.0
+    let n = retina.crop_to(l, b, 200.0, 100.0)
+    match (l.fading, n.fading) {
+        (.Some(p), .Some(q)) => {
+            let back = q.carried(n, l)
+            assert about(back.x0, p.x0) && about(back.y0, p.y0) && about(back.x1, p.x1) && about(back.y1, p.y1) && !about(p.x1, q.x1)
+        }
+        _ => { assert false }
+    }
+}
+
+test "a cut-out keeps the part of the mask that lay on it" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let assets = retina.Assets { faces: [], pictures: [grey(200, 100)] }
+        dab(wide(), mut assets, 60.0, 40.0, HARD)
+        let px = Vec.filled<u8>(200 * 100 * 4, 0)
+        for y in 20..80u64 { for x in 40..120u64 { for c in 0..4u64 { px[(y * 200 + x) * 4 + c] = 200 + (if c == 3 { 55u8 } else { 0 }) } } }
+        match retina.cut_out(wide(), image.Image { w: 200, h: 100, pixels: px }) {
+            .Some(got) => {
+                let (l, img) = move got
+                l.blob = "c"
+                assets.pictures.push(retina.Picture.new("c", move img))
+                let out = retina.render_page(on_black(l), assets, 1.0)
+                assert red_at(out, 60, 40) == 0 && red_at(out, 68, 40) == 0 && red_at(out, 73, 40) == 200 && red_at(out, 60, 53) == 200
+                // The same cut-out on a wider canvas, as it is sent to be changed.
+                let c = retina.canvas_of(l, 80.0, 60.0, 160.0, 90.0)
+                let o = retina.onto(l, assets, 100, 100)
+                assets.pictures.push(grey(160, 90))
+                c.blob = "p"
+                assets.pictures[0].hash = "old"
+                let p = retina.onto(c, assets, 100, 100)
+                let (ax, ay) = l.to_local(60.0, 40.0)
+                let (bx, by) = c.to_local(60.0, 40.0)
+                assert about(ax * o.kx + o.ox, bx * p.kx + p.ox) && about(ay * o.ky + o.oy, by * p.ky + p.oy)
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "a click goes through what is masked away" {
+    let assets = retina.Assets { faces: [], pictures: [grey(200, 100)] }
+    let d = on_black(retina.Layer { id: 0, kind: .Rect, name: "under", w: 200.0, h: 100.0 })
+    let top = d.add(wide())
+    dab(wide(), mut assets, 60.0, 40.0, HARD)
+    assert d.hit_seen(assets, 60.0, 40.0, 0.0) == .Some(1) && d.hit_seen(assets, 100.0, 40.0, 0.0) == .Some(top)
+    d.layers[1].fading = .Some(retina.Fading { x0: 0.0, y0: 0.0, x1: 0.2, y1: 0.0 })
+    assert d.hit_seen(assets, 190.0, 40.0, 0.0) == .Some(1) && d.hit_seen(assets, 90.0, 40.0, 0.0) == .Some(top)
+}
+
+test "a shadow goes with what is hidden" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let l = retina.Layer { id: 0, kind: .Rect, name: "r", x: 60.0, y: 20.0, w: 80.0, h: 50.0, shadow: 1.0, fading: .Some(retina.Fading { x0: 0.0 - 0.2, y0: 0.0, x1: 0.1, y1: 0.0 }) }
+        let d = on_black(l)
+        d.bg = retina.Fill { a: 0xffffff, b: 0xffffff }
+        let img = retina.render_page(d, retina.Assets { faces: [], pictures: [] }, 1.0)
+        assert red_at(img, 70, 74) < 240 && red_at(img, 130, 74) == 255 && red_at(img, 142, 50) == 255
+    }
+}
+
+test "a stencil comes back from disk as it was, and a damaged one is refused" {
+    let s = retina.Stencil.fresh(300.0, 200.0)
+    for i in 5000..9000u64 { s.px[i] = (i % 256).to_u8() }
+    let b = s.pack()
+    assert b.len() < 12000
+    try {
+        let t = retina.Stencil.unpack("m", b)?
+        assert t.w == s.w && t.h == s.h && t.px == s.px && t.hash == "m"
+    } catch { _ => { assert false } }
+    for n in [0u64, 8, 14, b.len() - 1] {
+        let ok: bool = try { let _ = retina.Stencil.unpack("m", b[0..n])?; true } catch { _ => false }
+        assert !ok
+    }
+}
+
+test "designs saved before masks still open" {
+    let l = retina.Layer { id: 1, kind: .Rect, name: "r" }
+    let json = std.json.encode(l)
+    let at = json.find("\"mask\"") ?? 0
+    let end = json.find("\"text\"") ?? 0
+    assert at > 0 && end > at
+    let old = "${json[0..at]}${json[end..]}"
+    try { assert std.json.decode<retina.Layer>(old)? == l } catch { _ => { assert false } }
+}

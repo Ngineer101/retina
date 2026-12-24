@@ -67,6 +67,8 @@ pub fn cut_out(frame: retina.Layer, img: image.Image) -> Option<(retina.Layer, i
     l.pan_y = 0.0
     l.radius = 0.0
     l.shadow = 0.0
+    if !l.mask.is_empty() { l.mask_at = frame.mask_at.within(x0.to_f32() / iw, y0.to_f32() / ih, w.to_f32() / iw, h.to_f32() / ih) }
+    if frame.fading is .Some(g) { l.fading = .Some(g.carried(frame, l)) }
     // A vignette belongs to the whole photo, and stays on the background.
     l.adjust.vignette = 0.0
     .Some((move l, image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }))
@@ -104,5 +106,7 @@ pub fn canvas_of(l: retina.Layer, pw: f32, ph: f32, cw: f32, ch: f32) -> retina.
     f.zoom = 1.0
     f.pan_x = 0.0
     f.pan_y = 0.0
+    if !l.mask.is_empty() { f.mask_at = l.mask_at.within((pw - cw) * 0.5 / pw, (ph - ch) * 0.5 / ph, cw / pw, ch / ph) }
+    if l.fading is .Some(g) { f.fading = .Some(g.carried(l, f)) }
     f
 }

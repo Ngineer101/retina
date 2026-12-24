@@ -1,0 +1,298 @@
+/// Hiding part of a layer without cutting anything away: a fade between two points, and a stencil
+/// painted with a brush. Both multiply how much of the layer shows.
+namespace retina
+
+/// The layer shows in full at the first point and is gone at the second. Points are measured from
+/// the layer's middle, in its widths and heights.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Fading { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+/// A rectangle in shares of a stencil.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Area { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 1.0, pub h: f32 = 1.0 }
+
+/// How much shows at each point: 255 is all of it. On a photo it lies over the whole photo, so it
+/// stays with what is pictured however that is cropped; on anything else it fills the layer's box.
+pub struct Stencil {
+    pub hash: str
+    pub w: u64
+    pub h: u64
+    pub px: Vec<u8>
+}
+
+/// The longest side of a new stencil: enough for clean edges, small enough to paint on without a wait.
+const FINEST: f32 = 2048.0
+const COARSEST: f32 = 1024.0
+
+/// One where everything shows, in the shape of `w` by `h`.
+pub fn Stencil.fresh(w: f32, h: f32) -> retina.Stencil {
+    let long = std.f32.max(std.f32.max(w, h), 1.0)
+    let k = std.f32.clamp(long, COARSEST, FINEST) / long
+    let sw = std.f32.max(std.f32.round(w * k), 1.0).to_u64()
+    let sh = std.f32.max(std.f32.round(h * k), 1.0).to_u64()
+    retina.Stencil { hash: "", w: sw, h: sh, px: Vec.filled<u8>(sw * sh, 255) }
+}
+
+const SIGN: [u8; 4] = b"RMK1"
+
+/// As it is kept on disk. Most of a stencil is one value over and over, so it is runs: how many, seven
+/// bits at a time from the lowest, then the value.
+pub fn Stencil.pack(s: retina.Stencil) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in SIGN { out.push(b) }
+    for n in [s.w, s.h] { for i in 0..4u64 { out.push(((n >> (i * 8)) & 255).to_u8()) } }
+    let p = s.px.view_of()
+    let i: u64 = 0
+    while i < p.len {
+        let v = p[i]
+        let from = i
+        while i < p.len && p[i] == v { i += 1 }
+        let n = i - from
+        while n > 127 { out.push(((n & 127) | 128).to_u8()); n = n >> 7 }
+        out.push(n.to_u8())
+        out.push(v)
+    }
+    out
+}
+
+pub fn Stencil.unpack(hash: str, b: [u8]) -> retina.Stencil fails { retina.Damaged } {
+    if b.len < 12 { fail retina.Damaged { hash: hash.clone() } }
+    for i in 0..4u64 { if b[i] != SIGN[i] { fail retina.Damaged { hash: hash.clone() } } }
+    let (w, h) = (0u64, 0u64)
+    for i in 0..4u64 { w = w | (b[4 + i].to_u64() << (i * 8)); h = h | (b[8 + i].to_u64() << (i * 8)) }
+    if w == 0 || h == 0 || w > 8192 || h > 8192 { fail retina.Damaged { hash: hash.clone() } }
+    let px = Vec.filled<u8>(w * h, 0)
+    let (at, i) = (0u64, 12u64)
+    while i < b.len {
+        let (n, shift) = (0u64, 0u64)
+        loop {
+            if i >= b.len || shift > 28 { fail retina.Damaged { hash: hash.clone() } }
+            n = n | ((b[i].to_u64() & 127) << shift)
+            shift += 7
+            i += 1
+            if b[i - 1] < 128 { break }
+        }
+        if i >= b.len || n > w * h - at { fail retina.Damaged { hash: hash.clone() } }
+        for k in at..at + n { px[k] = b[i] }
+        at += n
+        i += 1
+    }
+    if at != w * h { fail retina.Damaged { hash: hash.clone() } }
+    retina.Stencil { hash: hash.clone(), w, h, px }
+}
+
+pub fn Stencil.invert(mut s: retina.Stencil) { for i in 0..s.px.len() { s.px[i] = 255 - s.px[i] } }
+
+pub fn Assets.stencil(a: retina.Assets, hash: str) -> Option<u64> {
+    if hash.is_empty() { return .None }
+    for i in 0..a.stencils.len() { if a.stencils[i].hash == hash { return .Some(i) } }
+    .None
+}
+
+/// Where a stencil lies on a layer. From a point measured from the layer's middle, along its own
+/// axes, the texel is `(x * cos + y * sin) * kx + ox` across and `(y * cos - x * sin) * ky + oy` down.
+@derive(Copy)
+pub struct Onto { pub cos: f32, pub sin: f32, pub kx: f32, pub ky: f32, pub ox: f32, pub oy: f32 }
+
+/// The photo in a layer: its size in pixels. `.None` for everything else, 3D objects included.
+priv fn photo_size(l: retina.Layer, assets: retina.Assets) -> Option<(f32, f32)> {
+    if !(l.kind is .Image) || l.solid is .Some(_) { return .None }
+    match assets.picture(l.blob) {
+        .Some(p) => .Some((assets.pictures[p].levels[0].w.to_f32(), assets.pictures[p].levels[0].h.to_f32()))
+        .None => .None
+    }
+}
+
+/// A stencil made to measure for a layer that has none.
+pub fn fresh_stencil(l: retina.Layer, assets: retina.Assets) -> retina.Stencil {
+    let (w, h) = photo_size(l, assets) ?? (l.w, l.h)
+    retina.Stencil.fresh(w, h)
+}
+
+pub fn onto(l: retina.Layer, assets: retina.Assets, sw: u64, sh: u64) -> retina.Onto {
+    let (w, h) = (sw.to_f32(), sh.to_f32())
+    let a = l.mask_at
+    if photo_size(l, assets) is .Some(size) {
+        let (iw, ih) = size
+        let f = retina.fit_of(l, iw, ih)
+        return retina.Onto { cos: f.cos, sin: f.sin, kx: a.w * w / (f.k * iw), ky: a.h * h / (f.k * ih), ox: (a.x + f.u / iw * a.w) * w, oy: (a.y + f.v / ih * a.h) * h }
+    }
+    retina.Onto { cos: 1.0, sin: 0.0, kx: a.w * w / l.w, ky: a.h * h / l.h, ox: (a.x + 0.5 * a.w) * w, oy: (a.y + 0.5 * a.h) * h }
+}
+
+/// The part of the stencil that lies on `x`, `y`, `w`, `h` of what this one lies on, all in shares.
+pub fn Area.within(a: retina.Area, x: f32, y: f32, w: f32, h: f32) -> retina.Area {
+    retina.Area { x: a.x + x * a.w, y: a.y + y * a.h, w: a.w * w, h: a.h * h }
+}
+
+/// The same fade over the page after a layer's box has changed from `from` to `to`.
+pub fn Fading.carried(f: retina.Fading, from: retina.Layer, to: retina.Layer) -> retina.Fading {
+    let (s, c) = std.f32.sin_cos(from.rot)
+    let out: [f32; 4] = [0.0; 4]
+    for n in 0..2u64 {
+        let (x, y) = if n == 0 { (f.x0 * from.w, f.y0 * from.h) } else { (f.x1 * from.w, f.y1 * from.h) }
+        let (px, py) = (from.x + from.w * 0.5 + x * c - y * s, from.y + from.h * 0.5 + x * s + y * c)
+        let (lx, ly) = to.to_local(px, py)
+        out[n * 2] = lx / to.w
+        out[n * 2 + 1] = ly / to.h
+    }
+    retina.Fading { x0: out[0], y0: out[1], x1: out[2], y1: out[3] }
+}
+
+/// A layer's fade and stencil worked out for one scale.
+@derive(Copy)
+pub struct Cut {
+    /// Whether there is anything to work out at all.
+    pub on: bool
+    priv hw: f32
+    priv hh: f32
+    /// How far into the fade a point is: `x * dx + y * dy + d0`.
+    priv fades: bool
+    priv dx: f32
+    priv dy: f32
+    priv d0: f32
+    priv painted: bool
+    priv which: u64
+    priv to: retina.Onto
+    /// Texels to each side to average when several fall on one pixel, or 0.
+    priv spread: f32
+}
+
+pub fn cut_of(l: retina.Layer, assets: retina.Assets, scale: f32) -> retina.Cut {
+    let c = retina.Cut {
+        on: false, hw: l.w * 0.5 * scale, hh: l.h * 0.5 * scale, fades: false, dx: 0.0, dy: 0.0, d0: 0.0
+        painted: false, which: 0, to: retina.Onto { cos: 1.0, sin: 0.0, kx: 1.0, ky: 1.0, ox: 0.0, oy: 0.0 }, spread: 0.0
+    }
+    if l.fading is .Some(f) {
+        let (ax, ay) = (f.x0 * l.w * scale, f.y0 * l.h * scale)
+        let (vx, vy) = (f.x1 * l.w * scale - ax, f.y1 * l.h * scale - ay)
+        let long = std.f32.max(vx * vx + vy * vy, 0.0001)
+        c.fades = true
+        c.dx = vx / long
+        c.dy = vy / long
+        c.d0 = 0.0 - ax * c.dx - ay * c.dy
+    }
+    if assets.stencil(l.mask) is .Some(i) {
+        c.painted = true
+        c.which = i
+        c.to = retina.onto(l, assets, assets.stencils[i].w, assets.stencils[i].h)
+        c.to.kx /= scale
+        c.to.ky /= scale
+        let many = std.f32.max(c.to.kx, c.to.ky)
+        if many > 1.5 { c.spread = many * 0.25 }
+    }
+    c.on = c.fades || c.painted
+    c
+}
+
+/// How much shows at a point measured from the layer's middle along its axes, 0 to 1. Beyond the
+/// layer's edge it is as at the edge, so a shadow goes where the layer goes.
+pub fn Cut.at(c: retina.Cut, assets: retina.Assets, lx: f32, ly: f32) -> f32 {
+    let x = std.f32.clamp(lx, 0.0 - c.hw, c.hw)
+    let y = std.f32.clamp(ly, 0.0 - c.hh, c.hh)
+    let m: f32 = 1.0
+    if c.fades {
+        let t = std.f32.clamp(x * c.dx + y * c.dy + c.d0, 0.0, 1.0)
+        m = 1.0 - t * t * (3.0 - 2.0 * t)
+    }
+    if c.painted && m > 0.0 {
+        let u = (x * c.to.cos + y * c.to.sin) * c.to.kx + c.to.ox - 0.5
+        let v = (y * c.to.cos - x * c.to.sin) * c.to.ky + c.to.oy - 0.5
+        if c.spread > 0.0 {
+            let d = c.spread
+            m *= (texel(assets.stencils[c.which], u - d, v - d) + texel(assets.stencils[c.which], u + d, v - d) + texel(assets.stencils[c.which], u - d, v + d) + texel(assets.stencils[c.which], u + d, v + d)) * 0.25
+        } else { m *= texel(assets.stencils[c.which], u, v) }
+    }
+    m
+}
+
+@inline(always)
+priv fn texel(s: retina.Stencil, u: f32, v: f32) -> f32 {
+    let cu = std.f32.clamp(u, 0.0, (s.w - 1).to_f32())
+    let cv = std.f32.clamp(v, 0.0, (s.h - 1).to_f32())
+    let x = cu.to_u32().to_u64()
+    let y = cv.to_u32().to_u64()
+    let a = y * s.w + x
+    let right: u64 = if x + 1 < s.w { 1 } else { 0 }
+    let down: u64 = if y + 1 < s.h { s.w } else { 0 }
+    let fx = cu - x.to_f32()
+    let fy = cv - y.to_f32()
+    let p = s.px.view_of()
+    let top = p[a].to_f32() * (1.0 - fx) + p[a + right].to_f32() * fx
+    let low = p[a + down].to_f32() * (1.0 - fx) + p[a + down + right].to_f32() * fx
+    (top * (1.0 - fy) + low * fy) * 0.003921569
+}
+
+/// The topmost layer that can be seen and changed under a point. Where a layer is masked away, what is
+/// behind it is what gets hit.
+pub fn Doc.hit_seen(d: retina.Doc, assets: retina.Assets, px: f32, py: f32, slop: f32) -> Option<u64> {
+    let i = d.layers.len()
+    while i > 0 {
+        i -= 1
+        if d.is_hidden(i) || d.layers[i].locked || !d.layers[i].contains(px, py, slop) { continue }
+        let c = retina.cut_of(d.layers[i], assets, 1.0)
+        let (lx, ly) = d.layers[i].to_local(px, py)
+        if !c.on || c.at(assets, lx, ly) > 0.04 { return .Some(d.layers[i].id) }
+    }
+    .None
+}
+
+/// A round brush.
+@derive(Copy, Eq)
+pub struct Brush {
+    /// In the units of the page.
+    pub radius: f32
+    /// How much of the radius fades out, 0 to 1.
+    pub soft: f32
+    /// How much one stroke hides or brings back, 0 to 1.
+    pub strength: f32
+    pub reveal: bool
+}
+
+/// One stroke in the making. Going over the same place again in a stroke adds nothing, so a soft
+/// edge stays soft.
+pub struct Stroke {
+    priv was: Vec<u8>
+    priv done: Vec<u8>
+}
+
+pub fn Stroke.none() -> retina.Stroke { retina.Stroke { was: [], done: [] } }
+
+pub fn Stroke.begin(s: retina.Stencil) -> retina.Stroke { retina.Stroke { was: s.px.clone(), done: Vec.filled<u8>(s.px.len(), 0) } }
+
+/// Paints from one point to another, both measured from the layer's middle along its axes.
+pub fn Stroke.paint(mut k: retina.Stroke, mut s: retina.Stencil, o: retina.Onto, b: retina.Brush, ax: f32, ay: f32, bx: f32, by: f32) {
+    if k.was.len() != s.px.len() { return }
+    let (px, py) = (ax * o.cos + ay * o.sin, ay * o.cos - ax * o.sin)
+    let (qx, qy) = (bx * o.cos + by * o.sin, by * o.cos - bx * o.sin)
+    // The hardest edge still spans about a texel, or it would be jagged.
+    let fine = 1.0 / std.f32.min(o.kx, o.ky)
+    let r = std.f32.max(b.radius, fine)
+    let inner = std.f32.max(std.f32.min(r * (1.0 - b.soft), r - fine), 0.0)
+    let x0 = span(std.f32.min(px, qx) - r, o.kx, o.ox, s.w)
+    let x1 = span(std.f32.max(px, qx) + r + fine, o.kx, o.ox, s.w)
+    let y0 = span(std.f32.min(py, qy) - r, o.ky, o.oy, s.h)
+    let y1 = span(std.f32.max(py, qy) + r + fine, o.ky, o.oy, s.h)
+    let (vx, vy) = (qx - px, qy - py)
+    let long = std.f32.max(vx * vx + vy * vy, 0.000001)
+    for y in y0..y1 {
+        let wy = (y.to_f32() + 0.5 - o.oy) / o.ky - py
+        for x in x0..x1 {
+            let wx = (x.to_f32() + 0.5 - o.ox) / o.kx - px
+            let t = std.f32.clamp((wx * vx + wy * vy) / long, 0.0, 1.0)
+            let (dx, dy) = (wx - vx * t, wy - vy * t)
+            let d2 = dx * dx + dy * dy
+            if d2 >= r * r { continue }
+            let got: u8 = if d2 <= inner * inner { 255 } else { ((1.0 - std.f32.smoothstep(inner, r, std.f32.sqrt(d2))) * 255.0 + 0.5).to_u8() }
+            let i = y * s.w + x
+            if got <= k.done[i] { continue }
+            k.done[i] = got
+            let w = k.was[i].to_f32()
+            let a = got.to_f32() * 0.003921569 * b.strength
+            s.px[i] = (w + ((if b.reveal { 255.0 } else { 0.0 }) - w) * a + 0.5).to_u8()
+        }
+    }
+}
+
+/// Which texel a distance along the stencil's axis falls on, kept on it.
+priv fn span(at: f32, k: f32, o: f32, most: u64) -> u64 { std.f32.clamp(at * k + o, 0.0, most.to_f32()).to_u64() }

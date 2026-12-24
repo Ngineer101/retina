@@ -1,0 +1,462 @@
+/// The mask tool: a brush that hides parts of a layer or brings them back, and a fade drawn between
+/// two points. Each stroke is saved as it ends, so undo takes them back one at a time.
+namespace retina
+
+/// The stencil being painted on, kept apart from the design's own so that a stroke that isn't
+/// finished can never be saved or left behind.
+const LIVE: str = "live"
+
+/// The brush keeps its settings from one layer to the next. The size is across, in points on the
+/// screen, so zooming in is how to paint finer.
+@derive(Copy, Eq)
+pub struct Painting {
+    pub size: f32 = 80.0
+    pub soft: f32 = 0.5
+    pub strength: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct Masking {
+    pub layer: u64
+    /// Drawing a fade rather than brushing.
+    pub fade: bool = false
+    pub reveal: bool = false
+    /// Where the pointer is over the canvas, and whether Shift turns the brush around.
+    pub over: Option<(f32, f32)> = .None
+    pub other: bool = false
+    /// The size or softness is being changed, so the brush shows in the middle of the window.
+    pub sizing: bool = false
+    /// Whether the stroke being made brings back.
+    pub back: bool = false
+}
+
+const LEAST_BRUSH: f32 = 6.0
+const MOST_BRUSH: f32 = 400.0
+
+/// Where the layer being masked is in the design.
+priv fn masked(a: retina.App) -> Option<u64> { match a.masking { .Some(k) => a.doc.index_of(k.layer), .None => .None } }
+
+/// The design with the working stencil in place. While bringing back, what is hidden shows through
+/// faintly, to see where to paint.
+pub fn App.with_mask(a: retina.App, mut d: retina.Doc) {
+    let .Some(k) = a.masking else { return }
+    let .Some(i) = d.index_of(k.layer) else { return }
+    d.layers[i].mask = LIVE
+    if k.reveal && !k.fade {
+        let ghost = d.layers[i].clone()
+        ghost.mask = ""
+        ghost.shadow = 0.0
+        ghost.blend = .Normal
+        ghost.opacity *= 0.28
+        d.layers.push(move ghost)
+        d.reorder(d.layers.len() - 1, i)
+    }
+}
+
+pub fn App.start_mask(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) {
+    // With one layer there is nothing to ask.
+    if a.chosen().is_empty() && a.doc.layers.len() == 1 { a.choose(a.doc.layers[0].id) }
+    let .Some(i) = a.current() else {
+        a.say(if a.picked.is_empty() { "Select a layer to mask it." } else { "Masks go on one layer at a time. Select a single layer." }, mut c)
+        return
+    }
+    if a.doc.is_hidden(i) { a.say("This layer is hidden. Show it to mask it.", mut c); return }
+    // A layer that already fades and isn't painted on is most likely open to change the fade.
+    let l = a.doc.layers[i].clone()
+    a.masking = .Some(retina.Masking { layer: l.id, fade: l.mask.is_empty() && l.fading is .Some(_) })
+    a.grab = .None
+    a.reframing = false
+    a.panel = .None
+    a.hover = 0
+    a.sync_mask()
+}
+
+/// Makes the working stencil match the design, dropping a stroke that isn't finished. Closes the tool
+/// when its layer is gone.
+pub fn App.sync_mask(mut a: retina.App) {
+    if a.masking is .None { return }
+    if a.grab is .Brush { .. } { a.grab = .None }
+    a.assets.stencils.retain { s => s.hash != LIVE }
+    a.art += 1
+    let .Some(i) = masked(a) else { a.masking = .None; return }
+    if a.doc.is_hidden(i) { a.masking = .None; return }
+    if a.assets.stencil(a.doc.layers[i].mask) is .Some(n) {
+        a.assets.stencils.push(retina.Stencil { hash: LIVE, w: a.assets.stencils[n].w, h: a.assets.stencils[n].h, px: a.assets.stencils[n].px.clone() })
+    }
+}
+
+pub fn App.end_mask(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if a.masking is .None { return }
+    end_drag(mut a, mut c)
+    a.masking = .None
+    a.grab = .None
+    a.stroke = retina.Stroke.none()
+    a.assets.stencils.retain { s => s.hash != LIVE }
+}
+
+/// The working stencil, made if the layer has none.
+priv fn live(mut a: retina.App, i: u64) -> u64 {
+    if a.assets.stencil(LIVE) is .Some(n) { return n }
+    let s = retina.fresh_stencil(a.doc.layers[i], a.assets)
+    s.hash = LIVE
+    a.assets.stencils.push(move s)
+    a.assets.stencils.len() - 1
+}
+
+/// Saves the working stencil as the layer's own. One that hides nothing is no mask at all.
+priv fn keep(mut a: retina.App, action: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = masked(a) else { return }
+    let .Some(n) = a.assets.stencil(LIVE) else { return }
+    let hides = false
+    for v in a.assets.stencils[n].px { if v != 255 { hides = true; break } }
+    let hash = ""
+    if hides {
+        let dir = a.repo.dir.clone()
+        try { hash = retina.put_object(dir, a.assets.stencils[n].pack())? } catch {
+            _ => {
+                a.say("Couldn't save this change. Check that the disk isn't full.", mut c)
+                a.sync_mask()
+                return
+            }
+        }
+        if a.assets.stencil(hash) is .None {
+            a.assets.stencils.push(retina.Stencil { hash: hash.clone(), w: a.assets.stencils[n].w, h: a.assets.stencils[n].h, px: a.assets.stencils[n].px.clone() })
+        }
+    } else { a.doc.layers[i].mask_at = retina.Area {} }
+    a.doc.layers[i].mask = hash
+    // Older ones are read again if someone goes back to them.
+    let used: Vec<str> = [LIVE]
+    for l in a.doc.layers { used.push(l.mask.clone()) }
+    a.assets.stencils.retain { s => used.contains(s.hash) }
+    a.commit(action, mut c)
+}
+
+/// Finishes whatever the pointer was doing.
+priv fn end_drag(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let grab = a.grab
+    a.grab = .None
+    let .Some(i) = masked(a) else { return }
+    let name = a.doc.layers[i].name.clone()
+    match grab {
+        .Brush { .. } => {
+            let back = match a.masking { .Some(k) => k.back, .None => false }
+            keep(mut a, if back { "Brought back part of $name" } else { "Hid part of $name" }, mut c)
+        }
+        .FadeNew { .. } | .FadeEnd { .. } => {
+            let was: Option<retina.Fading> = match a.before { .Some(b) => b.fading, .None => .None }
+            a.before = .None
+            if !(was == a.doc.layers[i].fading) { a.commit("Faded $name", mut c) }
+        }
+        _ => {}
+    }
+}
+
+/// Paints from one point of the page to another.
+priv fn brush_to(mut a: retina.App, fx: f32, fy: f32, px: f32, py: f32) {
+    let .Some(i) = masked(a) else { return }
+    let .Some(n) = a.assets.stencil(LIVE) else { return }
+    let r = a.painting.size * 0.5 / a.cam.scale
+    let (ax, ay) = a.doc.layers[i].to_local(fx, fy)
+    let (bx, by) = a.doc.layers[i].to_local(px, py)
+    let o = retina.onto(a.doc.layers[i], a.assets, a.assets.stencils[n].w, a.assets.stencils[n].h)
+    let back = match a.masking { .Some(k) => k.back, .None => false }
+    a.stroke.paint(mut a.assets.stencils[n], o, retina.Brush { radius: r, soft: a.painting.soft, strength: a.painting.strength, reveal: back }, ax, ay, bx, by)
+    // A page unit to spare, for texels that reach past the brush.
+    let e = r + 2.0 + 2.0 / a.cam.scale
+    let (x0, y0, x1, y1) = a.wet ?? (fx, fy, fx, fy)
+    a.wet = .Some((std.f32.min(x0, std.f32.min(fx, px) - e), std.f32.min(y0, std.f32.min(fy, py) - e), std.f32.max(x1, std.f32.max(fx, px) + e), std.f32.max(y1, std.f32.max(fy, py) + e)))
+}
+
+/// A point of the page as a fade counts them.
+priv fn share(l: retina.Layer, px: f32, py: f32) -> (f32, f32) { let (x, y) = l.to_local(px, py); (x / l.w, y / l.h) }
+
+/// The end of a fade in the window.
+priv fn fade_spot(l: retina.Layer, cam: retina.Camera, f: retina.Fading, end: bool) -> ui.canvas.Pt {
+    if end { spot(l, cam, f.x1 * l.w, f.y1 * l.h) } else { spot(l, cam, f.x0 * l.w, f.y0 * l.h) }
+}
+
+/// The point brought in line with `fx`, `fy` at the nearest eighth of a turn.
+priv fn in_line(fx: f32, fy: f32, px: f32, py: f32) -> (f32, f32) {
+    let (dx, dy) = (px - fx, py - fy)
+    let step: f32 = 0.7853982
+    let (s, c) = std.f32.sin_cos(std.f32.round(std.f32.atan2(dy, dx) / step) * step)
+    let d = dx * c + dy * s
+    (fx + d * c, fy + d * s)
+}
+
+/// Fades that take one click: to the left, the right, the top and the bottom.
+priv fn side_fade(n: u64) -> retina.Fading {
+    let ends: [(f32, f32); 4] = [(-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5)]
+    let (x, y) = ends[n]
+    retina.Fading { x0: 0.0, y0: 0.0, x1: x, y1: y }
+}
+
+priv fn resize_brush(mut a: retina.App, bigger: bool) {
+    let k: f32 = if bigger { 1.2 } else { 1.0 / 1.2 }
+    a.painting.size = std.f32.clamp(std.f32.round(a.painting.size * k), LEAST_BRUSH, MOST_BRUSH)
+}
+
+/// Answers a message while the tool is open. Gives back what it has nothing to do with, and closes
+/// first when that is about something else.
+pub fn App.mask_message(mut a: retina.App, move m: retina.Msg, mut c: ui.Cmds<retina.Msg>) -> Option<retina.Msg> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(k) = a.masking else { return .Some(move m) }
+    let .Some(i) = masked(a) else { a.masking = .None; a.grab = .None; return .Some(move m) }
+    let (fade, reveal) = (k.fade, k.reveal)
+    let l = a.doc.layers[i].clone()
+    match move m {
+        .Press { x, y, clicks: _, shift } => {
+            a.panel = .None
+            if a.space { a.grab = .Pan { x, y }; return .None }
+            let px = (x - a.cam.ox) / a.cam.scale
+            let py = (y - a.cam.oy) / a.cam.scale
+            if fade {
+                a.before = .Some(l.clone())
+                if l.fading is .Some(f) {
+                    for end in [true, false] {
+                        let at = fade_spot(l, a.cam, f, end)
+                        if near(x, y, at.x, at.y) { a.grab = .FadeEnd { end }; return .None }
+                    }
+                }
+                a.grab = .FadeNew { x: px, y: py }
+                return .None
+            }
+            let n = live(mut a, i)
+            k.back = reveal != shift
+            a.masking = .Some(k)
+            a.stroke = retina.Stroke.begin(a.assets.stencils[n])
+            a.grab = .Brush { x: px, y: py }
+            brush_to(mut a, px, py, px, py)
+        }
+        .Hover { x, y, shift } => {
+            k.over = .Some((x, y))
+            k.other = shift
+            a.masking = .Some(k)
+            let px = (x - a.cam.ox) / a.cam.scale
+            let py = (y - a.cam.oy) / a.cam.scale
+            match a.grab {
+                .Pan { .. } => return .Some(.Hover { x, y, shift })
+                .Brush { x: fx, y: fy } => { brush_to(mut a, fx, fy, px, py); a.grab = .Brush { x: px, y: py } }
+                .FadeNew { x: fx, y: fy } => {
+                    // A twitch isn't a fade.
+                    let far = std.f32.max(std.f32.abs(px - fx), std.f32.abs(py - fy)) * a.cam.scale
+                    if far < 6.0 { return .None }
+                    let (qx, qy) = if shift { in_line(fx, fy, px, py) } else { (px, py) }
+                    let (x0, y0) = share(l, fx, fy)
+                    let (x1, y1) = share(l, qx, qy)
+                    a.doc.layers[i].fading = .Some(retina.Fading { x0, y0, x1, y1 })
+                }
+                .FadeEnd { end } => {
+                    let .Some(f) = l.fading else { return .None }
+                    let (hx, hy) = if end { (f.x0, f.y0) } else { (f.x1, f.y1) }
+                    // The other end, on the page.
+                    let (s, co) = std.f32.sin_cos(l.rot)
+                    let (ox, oy) = (l.x + l.w * 0.5 + hx * l.w * co - hy * l.h * s, l.y + l.h * 0.5 + hx * l.w * s + hy * l.h * co)
+                    let (qx, qy) = if shift { in_line(ox, oy, px, py) } else { (px, py) }
+                    let (nx, ny) = share(l, qx, qy)
+                    a.doc.layers[i].fading = .Some(if end { retina.Fading { x0: f.x0, y0: f.y0, x1: nx, y1: ny } } else { retina.Fading { x0: nx, y0: ny, x1: f.x1, y1: f.y1 } })
+                }
+                _ => {}
+            }
+        }
+        .Release => end_drag(mut a, mut c)
+        .MaskOut => { k.over = .None; a.masking = .Some(k) }
+        .Key { key, mods, repeat } => {
+            match key {
+                .Space => { a.space = true }
+                .Enter => { if !repeat { a.end_mask(mut c) } }
+                .Escape => { if a.panel is .None { a.end_mask(mut c) } else { a.panel = .None } }
+                .Char { ch } => {
+                    match ch {
+                        '[' | '{' => resize_brush(mut a, false)
+                        ']' | '}' => resize_brush(mut a, true)
+                        'x' => { if !repeat && a.grab is .None { mask_mode(mut a, false, !reveal) } }
+                        'b' => { if a.grab is .None { mask_mode(mut a, false, reveal) } }
+                        'g' => { if a.grab is .None { mask_mode(mut a, true, reveal) } }
+                        'm' => { if !repeat && !mods.shift { a.end_mask(mut c) } }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Scrub { knob, value, done } => {
+            match knob {
+                .BrushSize => { a.painting.size = std.f32.round(value) }
+                .BrushSoft => { a.painting.soft = value }
+                .BrushStrength => { a.painting.strength = std.f32.max(value, 0.01) }
+                _ => {}
+            }
+            k.sizing = !done && !(knob is .BrushStrength)
+            a.masking = .Some(k)
+            if done { c.focus(stage_id()) }
+        }
+        .MaskMode { fade: f, reveal: r } => { mask_mode(mut a, f, r); c.focus(stage_id()) }
+        .MaskInvert => {
+            let n = live(mut a, i)
+            a.assets.stencils[n].invert()
+            a.art += 1
+            keep(mut a, "Inverted the mask on ${l.name}", mut c)
+            c.focus(stage_id())
+        }
+        .MaskClear => {
+            a.doc.layers[i].mask = ""
+            a.doc.layers[i].mask_at = retina.Area {}
+            a.sync_mask()
+            mask_mode(mut a, false, false)
+            a.commit("Removed the mask from ${l.name}", mut c)
+            c.focus(stage_id())
+        }
+        .FadeSide(n) => {
+            a.doc.layers[i].fading = .Some(side_fade(n))
+            a.commit("Faded ${l.name}", mut c)
+            c.focus(stage_id())
+        }
+        .FadeFlip => {
+            if l.fading is .Some(f) {
+                a.doc.layers[i].fading = .Some(retina.Fading { x0: f.x1, y0: f.y1, x1: f.x0, y1: f.y0 })
+                a.commit("Turned the fade on ${l.name} around", mut c)
+            }
+            c.focus(stage_id())
+        }
+        .FadeClear => {
+            a.doc.layers[i].fading = .None
+            a.commit("Removed the fade from ${l.name}", mut c)
+            c.focus(stage_id())
+        }
+        .MaskDone | .Mask => { a.end_mask(mut c); c.focus(stage_id()) }
+        .Escape => { if a.panel is .None { a.end_mask(mut c); c.focus(stage_id()) } else { a.panel = .None } }
+        .Undo => { end_drag(mut a, mut c); return .Some(.Undo) }
+        .Redo => { end_drag(mut a, mut c); return .Some(.Redo) }
+        // These have nothing to do with what is being edited, so the tool stays.
+        .Wheel { x, y, dx, dy, zoom } => return .Some(.Wheel { x, y, dx, dy, zoom })
+        .KeyUp { key } => return .Some(.KeyUp { key })
+        .StartAi(n) => return .Some(.StartAi(n))
+        .PollAi(n) => return .Some(.PollAi(n))
+        .LandAi(n) => return .Some(.LandAi(n))
+        .Sweep(dir) => return .Some(.Sweep(move dir))
+        .ClearToast(n) => return .Some(.ClearToast(n))
+        .LookUpdate(n) => return .Some(.LookUpdate(n))
+        .CheckUpdate => return .Some(.CheckUpdate)
+        .KeepSolid(n) => return .Some(.KeepSolid(n))
+        .ZoomFit => return .Some(.ZoomFit)
+        .ZoomIn => return .Some(.ZoomIn)
+        .ZoomOut => return .Some(.ZoomOut)
+        .Save => return .Some(.Save)
+        .Rename(t) => return .Some(.Rename(move t))
+        .Open(p) => return .Some(.Open(p))
+        .Export(how) => return .Some(.Export(how))
+        .ToggleHistory => return .Some(.ToggleHistory)
+        .ScrollFilm(d) => return .Some(.ScrollFilm(d))
+        .ShowQuiet => return .Some(.ShowQuiet)
+        .Visit { fork, version } => return .Some(.Visit { fork, version: move version })
+        .NameVersion(t) => return .Some(.NameVersion(move t))
+        other => { a.end_mask(mut c); return .Some(move other) }
+    }
+    .None
+}
+
+/// Switches between hiding, bringing back and fading.
+priv fn mask_mode(mut a: retina.App, fade: bool, reveal: bool) {
+    let .Some(k) = a.masking else { return }
+    k.fade = fade
+    k.reveal = reveal
+    a.masking = .Some(k)
+}
+
+priv fn ring(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, strong: f32) {
+    // Dark around light, to show on anything.
+    c.arc(ui.canvas.Pt.new(x, y), r + 1.0, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 1.25, ink: ui.Color.from_rgb(0x000000, 0.75 * strong) })
+    c.arc(ui.canvas.Pt.new(x, y), r, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 1.25, ink: ui.Color.from_rgb(0xffffff, strong) })
+}
+
+/// A plus or a minus, for what the brush would do.
+priv fn sign(mut c: ui.canvas.Ctx, x: f32, y: f32, plus: bool) {
+    for n in 0..2u64 {
+        let st = ui.canvas.StrokeStyle { width: if n == 0 { 3.5 } else { 1.5 }, ink: if n == 0 { ui.Color.from_rgb(0x000000, 0.65) } else { ink(0xffffff) }, caps: 1 }
+        c.line(ui.canvas.Pt.new(x - 4.0, y), ui.canvas.Pt.new(x + 4.0, y), st)
+        if plus { c.line(ui.canvas.Pt.new(x, y - 4.0), ui.canvas.Pt.new(x, y + 4.0), st) }
+    }
+}
+
+/// The brush under the pointer, or the fade with its two ends.
+pub fn mask_marks(a: retina.App, k: retina.Masking, mut c: ui.canvas.Ctx) {
+    let .Some(i) = a.doc.index_of(k.layer) else { return }
+    let l = a.doc.layers[i]
+    if a.grab is .None { outline(l, a.cam, mut c, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(BLUE, 0.5) }) }
+    if !k.fade {
+        let at: Option<(f32, f32)> = if k.sizing { .Some((a.vw * 0.5, a.vh * 0.5)) } else if a.space { .None } else { k.over }
+        if at is .Some(p) {
+            let (x, y) = p
+            let r = a.painting.size * 0.5
+            ring(mut c, x, y, r, 1.0)
+            if a.painting.soft > 0.05 && r > 12.0 { ring(mut c, x, y, r * std.f32.max(1.0 - a.painting.soft, 0.02), 0.35) }
+            if a.grab is .None && !k.sizing && r > 9.0 { sign(mut c, x, y, k.reveal != k.other) }
+        }
+        return
+    }
+    let .Some(f) = l.fading else { return }
+    let (p, q) = (fade_spot(l, a.cam, f, false), fade_spot(l, a.cam, f, true))
+    for n in 0..2u64 {
+        let st = ui.canvas.StrokeStyle { width: if n == 0 { 3.0 } else { 1.5 }, ink: if n == 0 { ui.Color.from_rgb(0x000000, 0.6) } else { ink(0xffffff) }, caps: 1 }
+        c.line(p, q, st)
+    }
+    // Full where it shows, empty where it is gone.
+    c.arc(p, 3.0, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 6.0, ink: ink(0xffffff) })
+    c.arc(p, 6.0, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) })
+    c.arc(q, 3.0, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 6.0, ink: ink(PANEL) })
+    c.arc(q, 6.0, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 2.0, ink: ink(0xffffff) })
+}
+
+priv fn hint(mut v: ui.View<retina.Msg>, key: str, words: str) {
+    let s = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(ink(SOFT)), pad: ui.Insets { left: 2.0, top: 3.0, right: 0.0, bottom: 1.0 } })
+    v.text(key, words, s)
+}
+
+pub fn mask_panel(a: retina.App, k: retina.Masking, mut v: ui.View<retina.Msg>) {
+    let .Some(i) = a.doc.index_of(k.layer) else { return }
+    let l = a.doc.layers[i]
+    v.col("mask-at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 70.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+        let s = card(mut v, 12.0, 18.0)
+        v.col("mask", ui.Box { style: s, w: fixed(PANEL_W + 26.0), h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: fixed(22.0), align: .Center, gap: 10.0 }) { mut v =>
+                let t = type_of(mut v, 13.0, true, INK)
+                v.text("name", "Mask", t)
+                v.space()
+                let q = type_of(mut v, 12.0, false, SOFT)
+                v.text("layer", retina.short_name(l.name), q)
+            }
+            v.row("kind", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                choice(mut v, "hide", "Hide", !k.fade && !k.reveal, .Fill, .MaskMode { fade: false, reveal: false })
+                choice(mut v, "reveal", "Bring back", !k.fade && k.reveal, fixed(92.0), .MaskMode { fade: false, reveal: true })
+                choice(mut v, "fade", "Fade", k.fade, .Fill, .MaskMode { fade: true, reveal: k.reveal })
+            }
+            if k.fade {
+                v.row("sides", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    let names: [str; 4] = ["Left", "Right", "Top", "Bottom"]
+                    for n in 0..4u64 { choice(mut v, names[n], names[n], l.fading == .Some(side_fade(n)), if n == 3 { fixed(66.0) } else { .Fill }, .FadeSide(n)) }
+                }
+                hint(mut v, "how", if l.fading is .Some(_) { "Drag either end to adjust it." } else { "Or drag on the page to draw a fade." })
+                if l.fading is .Some(_) {
+                    v.row("more", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                        choice(mut v, "flip", "Flip", false, .Fill, .FadeFlip)
+                        choice(mut v, "remove", "Remove fade", false, .Fill, .FadeClear)
+                    }
+                }
+            } else {
+                // The brush's own numbers, in the shape the controls read.
+                let b = retina.Layer { id: 0, kind: .Rect, name: "", w: a.painting.size, h: a.painting.soft, opacity: a.painting.strength }
+                scrub(mut v, b, .BrushSize, LEAST_BRUSH, MOST_BRUSH)
+                scrub(mut v, b, .BrushSoft, 0.0, 1.0)
+                scrub(mut v, b, .BrushStrength, 0.0, 1.0)
+                hint(mut v, "how", if k.reveal { "Hold Shift to hide." } else { "Hold Shift to bring back." })
+                v.row("more", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    choice(mut v, "invert", "Invert", false, .Fill, .MaskInvert)
+                    if !l.mask.is_empty() { choice(mut v, "clear", "Show all", false, .Fill, .MaskClear) }
+                }
+            }
+            v.spacer("gap", fixed(1.0), fixed(4.0))
+            choice(mut v, "done", "Done", true, .Fill, .MaskDone)
+        }
+        solid(mut v)
+    }
+}

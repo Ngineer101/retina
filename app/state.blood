@@ -16,6 +16,11 @@ pub enum Grab {
     Crop { hx: f32, hy: f32, x: f32, y: f32, from: retina.CropBox }
     /// Straightening by turning the photo about its middle, from where it and the pointer started.
     Straighten { from: f32, tilt: f32 }
+    /// Painting on a mask, from where the brush last was on the page.
+    Brush { x: f32, y: f32 }
+    /// Drawing a fade from a point of the page, or moving the end where it shows or where it is gone.
+    FadeNew { x: f32, y: f32 }
+    FadeEnd { end: bool }
     /// Several layers together, from where they were in `befores`.
     MoveAll { x: f32, y: f32 }
     ScaleAll { hx: f32, hy: f32 }
@@ -34,6 +39,7 @@ pub enum Knob {
     Exposure, Contrast, Highlights, Shadows, Warmth, Tint, Saturation, Fade, Vignette
     Turn, Tilt, Depth, Round, Rough, Light
     Straighten
+    BrushSize, BrushSoft, BrushStrength
 }
 
 @derive(Copy, Eq)
@@ -57,6 +63,12 @@ pub enum Msg {
     Crop, CropDone, CropCancel, CropReset
     CropShape(f32)
     CropPage(bool)
+    Mask, MaskDone, MaskInvert, MaskClear
+    /// The pointer has left the canvas.
+    MaskOut
+    MaskMode { fade: bool, reveal: bool }
+    FadeSide(u64)
+    FadeFlip, FadeClear
     Shape(retina.Form)
     Made(retina.Stuff)
     SolidText(str)
@@ -212,6 +224,12 @@ pub struct App {
     pub reframing: bool = false
     /// The crop tool, while it is open.
     pub crop: Option<retina.Crop> = .None
+    /// The mask tool, while it is open, and its brush.
+    pub masking: Option<retina.Masking> = .None
+    pub painting: retina.Painting = retina.Painting {}
+    pub stroke: retina.Stroke = retina.Stroke.none()
+    /// The part of the page painted on since it was last drawn, by its left, top, right and bottom.
+    pub wet: Option<(f32, f32, f32, f32)> = .None
     pub space: bool = false
     /// Which end of the gradient the swatches set.
     pub second: bool = false
@@ -357,6 +375,9 @@ pub fn App.refresh_line(mut a: retina.App) needs { std.sys.Fs } {
 pub fn load_assets(mut assets: retina.Assets, dir: str, doc: retina.Doc) -> bool needs { std.sys.Fs } {
     let all = true
     for l in doc.layers {
+        if !l.mask.is_empty() && assets.stencil(l.mask) is .None {
+            try { assets.stencils.push(retina.Stencil.unpack(l.mask, retina.get_object(dir, l.mask)?)?) } catch { _ => { all = false } }
+        }
         if !(l.kind is .Image) || assets.picture(l.blob) is .Some(_) { continue }
         if l.solid is .Some(_) {
             if retina.load_render(dir, retina.solid_name(l)) is .Some(img) { assets.pictures.push(retina.Picture.new(l.blob, move img)) }
@@ -387,6 +408,7 @@ priv fn show_head(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys
             a.bend = .None
             a.caret = .None
             a.reframing = false
+            a.sync_mask()
         }
         .None => a.say("This version is damaged and can't be shown.", mut c)
     }
@@ -553,7 +575,7 @@ priv fn press(mut a: retina.App, x: f32, y: f32, clicks: u32, shift: bool, mut c
             }
         }
     }
-    match a.doc.hit(px, py, 3.0 / a.cam.scale) {
+    match a.doc.hit_seen(a.assets, px, py, 3.0 / a.cam.scale) {
         .Some(id) => {
             if a.press_many(id, px, py, clicks, shift) { return }
             let already = id == a.sel
@@ -589,7 +611,7 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
     let px = (x - a.cam.ox) / a.cam.scale
     let py = (y - a.cam.oy) / a.cam.scale
     match a.grab {
-        .None => { a.hover = a.doc.hit(px, py, 0.0) ?? 0 }
+        .None => { a.hover = a.doc.hit_seen(a.assets, px, py, 0.0) ?? 0 }
         .Pan { x: fx, y: fy } => {
             a.cam.ox += x - fx
             a.cam.oy += y - fy
@@ -628,8 +650,8 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
             if shift || std.f32.abs(r - square) < 0.05 { r = square }
             a.doc.layers[i].rot = std.f32.rem_euclid(r + 3.1415927, 6.2831855) - 3.1415927
         }
-        // The crop tool moves its own box.
-        .Crop { .. } | .Straighten { .. } => {}
+        // The crop and mask tools handle these themselves.
+        .Crop { .. } | .Straighten { .. } | .Brush { .. } | .FadeNew { .. } | .FadeEnd { .. } => {}
         .MoveAll { .. } | .ScaleAll { .. } | .TurnAll { .. } | .Marquee { .. } => a.drag_many(px, py, shift)
         .Reframe { x: fx, y: fy, px: ox, py: oy } => {
             let .Some(i) = a.current() else { return }
@@ -739,6 +761,7 @@ pub fn knob_value(l: retina.Layer, k: retina.Knob) -> f32 {
         .Turn => s.turn / 6.2831855, .Tilt => s.tilt / 6.2831855, .Light => s.light / 6.2831855
         .Depth => s.depth, .Round => s.round, .Rough => s.rough
         .Straighten => l.tilt * 57.29578
+        .BrushSize => l.w, .BrushSoft => l.h, .BrushStrength => l.opacity
     }
 }
 
@@ -774,6 +797,8 @@ priv fn set_knob(mut l: retina.Layer, k: retina.Knob, v: f32) {
             }
             l.solid = .Some(s)
         }
+        // The brush isn't part of a layer.
+        .BrushSize | .BrushSoft | .BrushStrength => {}
     }
 }
 
@@ -784,6 +809,7 @@ pub fn knob_name(k: retina.Knob) -> str {
         .Contrast => "Contrast", .Highlights => "Highlights", .Shadows => "Shadows", .Warmth => "Warmth"
         .Tint => "Tint", .Saturation => "Saturation", .Fade => "Fade", .Vignette => "Vignette"
         .Turn => "Turn", .Tilt => "Tilt", .Depth => "Depth", .Round => "Roundness", .Rough => "Blur", .Light => "Light", .Straighten => "Straighten"
+        .BrushSize => "Size", .BrushSoft => "Softness", .BrushStrength => "Strength"
     }
 }
 
@@ -820,7 +846,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
         _ => false
     }
     // Typing 3D words saves one version when it pauses or something else is done, not one per letter.
-    let quiet = match m { .SolidText(_) | .GroupName(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) => true, _ => false }
+    let quiet = match m { .SolidText(_) | .GroupName(_) | .KeepSolid(_) | .Hover { .. } | .KeyUp { .. } | .ClearToast(_) | .PollAi(_) | .MaskOut => true, _ => false }
     if a.retyped && !quiet { a.commit(a.retyped_what.clone(), mut c) }
     // Doing anything else puts the list of blend modes away.
     if a.panel is .Blend {
@@ -829,6 +855,10 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
     }
     if a.crop is .Some(_) {
         let .Some(rest) = a.crop_message(move m, mut c) else { return move c }
+        m = move rest
+    }
+    if a.masking is .Some(_) {
+        let .Some(rest) = a.mask_message(move m, mut c) else { return move c }
         m = move rest
     }
     match move m {
@@ -910,6 +940,9 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             c.focus(stage_id())
         }
         .Crop => { a.start_crop(); c.focus(stage_id()) }
+        .Mask => { finish_text(mut a, mut c); a.start_mask(mut c); c.focus(stage_id()) }
+        // Only sent by the mask tool, which answers them itself.
+        .MaskDone | .MaskInvert | .MaskClear | .MaskOut | .MaskMode { .. } | .FadeSide(_) | .FadeFlip | .FadeClear => {}
         // Only sent by the crop tool, which answers them itself.
         .CropDone | .CropCancel | .CropReset | .CropShape(_) | .CropPage(_) => {}
         .AddRect => {
@@ -1122,6 +1155,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             a.choose(0)
             a.panel = .None
             a.assets.pictures = []
+            a.assets.stencils = []
             a.load_recents()
             a.now_ms = now_ms()
         }
@@ -1200,6 +1234,7 @@ pub fn App.open_editor(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { st
     a.started = true
     a.choose(0)
     a.assets.pictures = []
+    a.assets.stencils = []
     a.sharp = []
     a.tracer = retina.Tracer.none()
     show_head(mut a, mut c)
@@ -1253,7 +1288,7 @@ priv fn stage_key(mut a: retina.App, key: ui.KeyIn, mods: ui.Mods, repeat: bool,
             if mods.cmd || mods.ctrl || repeat { return }
             match ch {
                 't' => c.send(.AddText), 'd' => c.send(.AddSolid), 'r' => c.send(.AddRect), 'o' => c.send(.AddEllipse)
-                'c' => c.send(.Crop)
+                'c' => c.send(.Crop), 'm' => c.send(.Mask)
                 'i' => c.send(.AddImage), 'h' => c.send(.ToggleHistory), 'l' => c.send(.ToggleLayers), 'a' => c.send(.ToggleAi)
                 _ => {}
             }

@@ -55,6 +55,7 @@ Add PNG, JPEG, HEIC, WebP, GIF and BMP images. HEIC photos, as iPhones take them
 | Rotate a 3D object | Double-click it, then drag |
 | Edit text | Double-click it, or press Return |
 | Crop or straighten a photo | Select it, then `C` |
+| Hide part of a layer, or fade it out | Select it, then `M` |
 | Move a photo inside its frame | Double-click the photo, then drag |
 | Keep proportions, or free them | Hold Shift while resizing |
 | Turn in 15° steps | Hold Shift while turning |
@@ -78,6 +79,15 @@ Select a photo and press `C`, or click the crop button beside its name. Drag the
 To level a horizon, drag **Straighten**, or drag anywhere outside the box to turn the photo. The box shrinks just enough that no empty corners show.
 
 Nothing is cut away. Crop again to bring back what was outside.
+
+## Masks
+
+Select a photo, text, a shape or a 3D object and press `M`, or click the mask button beside its name. Nothing is erased: whatever you hide can be brought back later, and each stroke can be undone.
+
+- **Hide** paints parts away. **Bring back** paints them in again, and shows what is hidden faintly so you can see where. Hold Shift to do the opposite for one stroke, or press `X` to switch.
+- **Fade** blends the layer into what is behind it. Pick a side, or drag on the page to draw the fade yourself: it shows in full where you start and is gone where you stop. Hold Shift to keep it straight.
+
+`[` and `]` change the brush size. The brush stays the same size on your screen, so zoom in to paint fine details. On a photo the mask stays with what is pictured, so you can crop or straighten afterwards. Clicking a part that is hidden selects what is behind it.
 
 ## Groups
 

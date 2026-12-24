@@ -79,6 +79,7 @@ pub fn crop_to(l: retina.Layer, b: retina.CropBox, iw: f32, ih: f32) -> retina.L
     let (rx, ry) = b.room()
     n.pan_x = pan(mx, rx)
     n.pan_y = pan(my, ry)
+    if l.fading is .Some(f) { n.fading = .Some(f.carried(l, n)) }
     n
 }
 

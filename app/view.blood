@@ -238,6 +238,7 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
             .Down { button, clicks } => if button is .Left { .Send(.Press { x: e.x, y: e.y, clicks, shift: e.mods.shift }) } else { .Pass }
             .Move => .Send(.Hover { x: e.x, y: e.y, shift: e.mods.shift })
             .Up { .. } | .Cancel => .Send(.Release)
+            .Leave => if a.masking is .Some(_) { .Send(.MaskOut) } else { .Pass }
             .Wheel { dx, dy, .. } => .Send(.Wheel { x: e.x, y: e.y, dx, dy, zoom: e.mods.cmd || e.mods.ctrl })
             .Key { key, repeat } => {
                 // Plain characters come again as text; claiming them here would swallow typing.
@@ -262,6 +263,12 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
     }
     // Cropping is a moment on its own: everything else steps back until it is done.
     if a.crop is .Some(k) { retina.crop_panel(k, mut v); return }
+    if a.masking is .Some(k) {
+        retina.mask_panel(a, k, mut v)
+        if a.history { film(a, mut v) }
+        top_bar(a, mut v)
+        return
+    }
     if a.layers { layer_list(a, mut v) }
     if a.ai { retina.ai_panel(a, mut v) } else { inspector(a, mut v) }
     if a.history { film(a, mut v) }
@@ -273,6 +280,7 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
 /// Selection, handles, guides and the caret, drawn over the artwork at full sharpness.
 priv fn marks(a: retina.App, mut c: ui.canvas.Ctx) {
     if a.crop is .Some(k) { retina.crop_marks(a, k, mut c); return }
+    if a.masking is .Some(k) { retina.mask_marks(a, k, mut c); return }
     let blue = ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) }
     if a.grab is .None && a.hover_box() is .Some(h) { outline(h, a.cam, mut c, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(BLUE, 0.5) }) }
     many_marks(a, mut c)
@@ -422,7 +430,7 @@ pub fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f3
     let both = lo < 0.0
     let t = std.f32.clamp((val - lo) / (hi - lo), 0.0, 1.0)
     let shown = match k {
-        .Size => "${val.to_i64()}"
+        .Size | .BrushSize => "${val.to_i64()}"
         .Angle | .Turn | .Tilt | .Light => "${std.f32.round(val * 360.0).to_i64()}°"
         .Straighten => "${std.f32.round(val * 10.0) / 10.0}°"
         .Leading | .Zoom => "${std.f32.round(val * 100.0).to_i64()}%"
@@ -486,6 +494,7 @@ priv fn inspector(a: retina.App, mut v: ui.View<retina.Msg>) {
                         let n = type_of(mut v, 13.0, true, INK)
                         v.text_box("name", l.name, .Fill, fixed(18.0), n)
                         if l.kind is .Image && l.solid is .None { tool(mut v, "crop", "Crop", .Crop, 26.0, false, true, .Crop) }
+                        tool(mut v, "mask", "Mask", .Mask, 26.0, !l.mask.is_empty() || l.fading is .Some(_), true, .Mask)
                         tool(mut v, "copy", "Duplicate", .Copy, 26.0, false, true, .Duplicate)
                         tool(mut v, "trash", "Delete", .Trash, 26.0, false, true, .Delete)
                     }
