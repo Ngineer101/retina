@@ -1,0 +1,21 @@
+/// HEIC, the format iPhones save photos in. Every Mac can read it with `sips`, so photos are turned
+/// into JPEGs as they come in, and the rest of Retina never meets one.
+namespace retina
+
+/// The bytes of the picture at `path`, as something `load_picture` reads. Empty when it can't be read.
+pub fn read_picture(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
+    if !retina.is_heic(bytes) { return bytes }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let made = "$tmp/retina-${std.sys.Process.pid()}.jpg"
+    let cmd = std.sys.command("/usr/bin/sips")
+    // Colours go to sRGB, which is what Retina draws in; iPhone photos hold a wider range.
+    for x in ["-s", "format", "jpeg", "-s", "formatOptions", "95", "--matchTo", "/System/Library/ColorSync/Profiles/sRGB Profile.icc", path.clone(), "--out", made.clone()] {
+        cmd.args.push(x.clone())
+    }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    // Without a result the photo itself goes on, and is reported as one Retina can't read.
+    let jpeg: Vec<u8> = std.sys.Fs.read(made) ?? []
+    let _: Option<()> = try std.sys.Fs.remove(made)
+    if jpeg.is_empty() { bytes } else { jpeg }
+}

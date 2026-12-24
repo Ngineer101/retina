@@ -409,7 +409,7 @@ pub fn App.place(mut a: retina.App, bytes: [u8], name: str, mut c: ui.Cmds<retin
     let dir = a.repo.dir.clone()
     let read: Option<image.Image> = try retina.load_picture(bytes)
     let .Some(img) = move read else {
-        a.say("That file isn't an image Retina can read. Try a PNG, JPEG, WebP or GIF.", mut c)
+        a.say("That file isn't an image Retina can read. Try a PNG, JPEG, HEIC, WebP or GIF.", mut c)
         return
     }
     try {
@@ -882,7 +882,7 @@ pub fn update(mut a: retina.App, move m: retina.Msg, move c: ui.Cmds<retina.Msg>
             finish_text(mut a, mut c)
             let picked: Vec<str> = []
             try {
-                let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Add images"), prompt: .Some("Add"), allows_multiple: true, allowed_extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] })?
+                let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Add images"), prompt: .Some("Add"), allows_multiple: true, allowed_extensions: ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "bmp"] })?
                 if move got is .Some(v) { picked = move v }
             } catch { _ => a.say("There's no file picker on this system. Start Retina with an image path to add it.", mut c) }
             for path in picked { a.place_file(path, mut c) }
@@ -1078,8 +1078,12 @@ pub fn App.open_editor(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { st
     c.focus(stage_id())
 }
 
-pub fn App.place_file(mut a: retina.App, path: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
-    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
+pub fn App.place_file(mut a: retina.App, path: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    a.place_read(retina.read_picture(path), path, mut c)
+}
+
+/// Adds the picture at `path`, already read.
+pub fn App.place_read(mut a: retina.App, bytes: [u8], path: str, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
     if bytes.is_empty() { a.say("Couldn't read $path.", mut c); return }
     let name = path
     let cut: Option<u64> = try path.rfind("/")

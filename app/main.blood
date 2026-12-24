@@ -78,13 +78,14 @@ priv fn run() -> u8
     let n: u64 = 0
     while std.sys.Env.arg(n) is .Some(path) {
         n += 1
+        let bytes = retina.read_picture(path)
         if !app.editing() {
-            let img: Option<image.Image> = try retina.load_picture(std.sys.Fs.read(path) ?? [])
+            let img: Option<image.Image> = try retina.load_picture(bytes)
             let (dw, dh) = match img { .Some(m) => (m.w.to_f32(), m.h.to_f32()), .None => (1080.0f32, 1080.0f32) }
             let grow = std.f32.max(1080.0 / std.f32.max(dw, dh), 1.0)
             first = retina.update(mut app, .New { w: std.f32.round(dw * grow), h: std.f32.round(dh * grow) }, move first)
         }
-        app.place_file(path, mut first)
+        app.place_read(bytes, path, mut first)
     }
     app.begin_updates(mut first)
     let paint = retina.Painter {}

@@ -25,3 +25,12 @@ test "a palette finds the colours that are there" {
     let img = image.Image { w: 3, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255] }
     assert retina.palette(img, 5) == [0xff0000u32, 0x00ff00]
 }
+
+test "HEIC photos are told from other files" {
+    assert retina.is_heic(b"\x00\x00\x00\x24ftypheic\x00\x00\x00\x00")
+    assert retina.is_heic(b"\x00\x00\x00\x18ftypmif1")
+    // A video in the same container.
+    assert !retina.is_heic(b"\x00\x00\x00\x18ftypisom")
+    assert !retina.is_heic(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01")
+    assert !retina.is_heic(b"\x00\x00\x00\x18ftyp")
+}

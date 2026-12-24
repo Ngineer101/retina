@@ -30,6 +30,31 @@ screencapture -x "$shots/home.png" || true
 kill "$first"
 sleep 1
 
+# An iPhone photo: HEIC, held upright, so its pixels are stored sideways with a note to turn them.
+sips -s format jpeg docs/screenshot.png --out "$t/flat.jpg" >/dev/null
+{
+  printf '\xff\xd8\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00'
+  tail -c +3 "$t/flat.jpg"
+} >"$t/turned.jpg"
+sips -s format heic "$t/turned.jpg" --out "$t/photo.heic" >/dev/null
+[ "$(head -c 8 "$t/photo.heic" | tail -c 4)" = ftyp ] || fail "making a HEIC photo to test with"
+RETINA_HOME="$t/photos" RETINA_RELEASES="file://$t/web" "$t/Apps/Retina.app/Contents/MacOS/Retina" "$t/photo.heic" &
+photo=$!
+sleep 8
+screencapture -x "$shots/heic.png" || true
+kill "$photo" || fail "the app didn't stay open with a HEIC photo"
+sleep 1
+python3 - "$t/photos" <<'P' || fail "opening a HEIC photo the right way up"
+import json, pathlib, sys
+docs = []
+for f in pathlib.Path(sys.argv[1]).rglob("*"):
+    try: d = json.loads(f.read_bytes())
+    except (OSError, ValueError): continue
+    if isinstance(d, dict) and d.get("layers"): docs.append((d["w"], d["h"]))
+print("HEIC designs:", docs)
+sys.exit(not docs or not all(w < h for w, h in docs))
+P
+
 renumber 2
 ./scripts/publish-mac.sh "$t/repo.git" >/dev/null 2>&1
 open_app

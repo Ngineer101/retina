@@ -12,6 +12,15 @@ pub fn load_picture(bytes: [u8]) -> image.Image fails { image.Error } {
     upright(move img, orientation(bytes))
 }
 
+/// Whether this is a HEIC or HEIF photo, going by the brand at its start.
+pub fn is_heic(b: [u8]) -> bool {
+    if b.len() < 12 || b[4] != 'f' || b[5] != 't' || b[6] != 'y' || b[7] != 'p' { return false }
+    for brand in ["heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1"] {
+        if b[8..12] == std.bytes.of_str(brand) { return true }
+    }
+    false
+}
+
 /// The EXIF orientation of a JPEG, `1..=8`; `1`, upright, when there is none.
 pub fn orientation(b: [u8]) -> u64 {
     if b.len() < 4 || b[0] != 0xff || b[1] != 0xd8 { return 1 }
