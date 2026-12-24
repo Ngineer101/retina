@@ -17,6 +17,21 @@ priv fn font_dir() -> str needs { std.sys.Fs, std.sys.Process } {
     ""
 }
 
+/// The smallest the window gets, in points.
+const MIN_W: f32 = 880.0
+const MIN_H: f32 = 600.0
+
+/// Sizes the window to all of the screen that the menu bar and Dock leave free, and returns that size.
+priv fn fill_screen(mut sh: ui.Window) -> (f32, f32) needs { ui.WindowHost } {
+    let room = match sh.window_display() { .Some(d) => d.visible_rect(), .None => return (1280.0, 820.0) }
+    if room.w < 1.0 || room.h < 1.0 { return (1280.0, 820.0) }
+    let w = std.f32.max(std.f32.floor(room.w), MIN_W)
+    let h = std.f32.max(std.f32.floor(room.h), MIN_H)
+    sh.set_logical_size(w.to_u32(), h.to_u32())
+    let _ = sh.set_panel_origin(room.x, room.y)
+    (w, h)
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     provide { ui.WindowHost, ui.desktop.Host.Live, ui.desktop.CredentialHost.Live, std.tasks.PoolTasks } { run() }
 }
@@ -41,18 +56,21 @@ priv fn run() -> u8
     app.updater = retina.find_updater()
     // An update that was downloaded last time goes in before anything is shown.
     if app.update_waiting() { app.install_update(true); return 0 }
-    let sh = ui.Window.open(1280.0, 820.0, "Retina", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 880.0, min_h_pt: 600.0 })
+    // Hidden until it has been sized, so it never shows at the wrong size.
+    let sh = ui.Window.open(1280.0, 820.0, "Retina", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { start_hidden: true, min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("retina: couldn't open a window")
         return 2
     }
+    let (win_w, win_h) = fill_screen(mut sh)
+    sh.set_visible(true)
     for i in 0..FACES.len {
         let (_, file) = FACES[i]
         let _ = sh.font(ui.FACE_USER + i.to_u8(), "$dir/$file.ttf", 2)
     }
     app.load_recents()
     app.now_ms = std.sys.Clock.wall().ns.to_u64() / 1000000
-    let w = ui.Scene.open<retina.Msg>(512, 1280.0, 820.0)
+    let w = ui.Scene.open<retina.Msg>(512, win_w, win_h)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let text = ui.OutlineText { advance: 8.5 }
     // Images named on the command line open as a new design the size of the first.
