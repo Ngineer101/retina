@@ -54,7 +54,7 @@ Add PNG, JPEG, HEIC, WebP, GIF and BMP images. HEIC photos, as iPhones take them
 | Add a 3D object | `D` |
 | Rotate a 3D object | Double-click it, then drag |
 | Edit text | Double-click it, or press Return |
-| Crop a photo | Select it, then `C` |
+| Crop or straighten a photo | Select it, then `C` |
 | Move a photo inside its frame | Double-click the photo, then drag |
 | Keep proportions, or free them | Hold Shift while resizing |
 | Turn in 15° steps | Hold Shift while turning |
@@ -71,6 +71,8 @@ Add PNG, JPEG, HEIC, WebP, GIF and BMP images. HEIC photos, as iPhones take them
 Select a photo and press `C`, or click the crop button beside its name. Drag the box or its handles, or choose a shape such as 4:5 or 9:16. Hold Shift to keep the box's proportions. Return finishes; Escape leaves everything as it was.
 
 **Photo and page** makes the page match the crop, which is what you want when the photo is the whole picture. **Photo** keeps the page the size it is.
+
+To level a horizon, drag **Straighten**, or drag anywhere outside the box to turn the photo. The box shrinks just enough that no empty corners show.
 
 Nothing is cut away. Crop again to bring back what was outside.
 

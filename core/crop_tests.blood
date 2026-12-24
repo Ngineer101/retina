@@ -97,3 +97,111 @@ test "a new shape is the largest that fits, or keeps a tight crop's area" {
     let tight = retina.CropBox { x: 0.0, y: 0.0, w: 40.0, h: 40.0, full_w: 300.0, full_h: 200.0 }.shaped(4.0)
     assert about(tight.w, 80.0) && about(tight.h, 20.0) && about(tight.x, 0.0) && about(tight.y, 10.0)
 }
+
+priv fn upright_box() -> retina.CropBox { retina.CropBox { x: 60.0, y: 40.0, w: 150.0, h: 90.0, full_w: 300.0, full_h: 200.0 } }
+
+test "straightening shrinks the box only as far as it must, and gives it back" {
+    let b = upright_box()
+    // Room to spare: nothing changes size.
+    let little = b.tilted(0.05)
+    assert about(little.w, 150.0) && about(little.h, 90.0) && little.fits()
+    let all = retina.CropBox { x: 0.0, y: 0.0, w: 300.0, h: 200.0, full_w: 300.0, full_h: 200.0 }
+    for t in [0.02f32, 0.0 - 0.1, 0.4, 0.0 - 0.78] {
+        let n = all.tilted(t)
+        assert n.fits() && n.w < 300.0 && about(n.w, n.h * 1.5)
+        // Any bigger and a corner would leave the photo.
+        let more = n
+        more.w *= 1.01
+        more.h *= 1.01
+        more.x -= n.w * 0.005
+        more.y -= n.h * 0.005
+        assert !more.fits()
+    }
+    assert all.tilted(9.0).tilt == retina.MOST_TILT
+}
+
+test "a straightened crop opens again as it was made" {
+    let l = photo()
+    l.rot = 0.3
+    let b = retina.crop_of(l, 400.0, 300.0)
+    b.w = 120.0
+    b.h = 60.0
+    b.x = 30.0
+    b.y = 50.0
+    let t = b.tilted(0.2)
+    let again = retina.crop_of(retina.crop_to(l, t, 400.0, 300.0), 400.0, 300.0)
+    assert about(again.x, t.x) && about(again.y, t.y) && about(again.w, t.w) && about(again.h, t.h)
+    assert about(again.full_w, t.full_w) && again.tilt == t.tilt
+}
+
+test "dragging and moving stay on a tilted photo" {
+    for tilt in [0.3f32, 0.0 - 0.6] {
+        let b = upright_box().tilted(tilt)
+        for h in retina.HANDLES {
+            let (hx, hy) = h
+            for p in [(0.0f32 - 500.0, 0.0f32 - 500.0), (900.0, 900.0), (150.0, 90.0), (0.0f32 - 500.0, 900.0)] {
+                let (px, py) = p
+                for ratio in [0.0f32, b.w / b.h] {
+                    let n = b.dragged(hx, hy, px, py, ratio)
+                    assert n.fits() && n.w > 0.0 && n.h > 0.0
+                    if hx > 0.0 { assert about(n.x, b.x) }
+                    if hy < 0.0 { assert about(n.y + n.h, b.y + b.h) }
+                }
+                assert b.moved(px, py).fits()
+            }
+        }
+        for r in [0.5625f32, 1.0, 1.7777778] { assert b.shaped(r).fits() }
+    }
+}
+
+test "a tilted horizon comes out level and fills the frame" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Light above dark, along a line that climbs to the left by a tenth of a radian.
+        let px: Vec<u8> = []
+        for y in 0..120u64 {
+            for x in 0..160u64 {
+                let c = if y.to_f32() + 0.5 - 60.0 < (x.to_f32() + 0.5 - 80.0) * 0.1003 { 250u8 } else { 50u8 }
+                for v in [c, c, c, 255u8] { px.push(v) }
+            }
+        }
+        let assets = retina.Assets { faces: [], pictures: [retina.Picture.new("p", image.Image { w: 160, h: 120, pixels: px })] }
+        let d = retina.Doc.new(160.0, 120.0)
+        d.bg.a = 0xff0000
+        let _ = d.add(retina.Layer { id: 0, kind: .Image, name: "p", blob: "p", w: 160.0, h: 120.0 })
+        retina.crop_page(mut d, 0, retina.crop_of(d.layers[0], 160.0, 120.0).tilted(0.0 - 0.1), 160.0, 120.0)
+        let img = retina.render_page(d, assets, 1.0)
+        let w = img.w.to_u64()
+        let h = img.h.to_u64()
+        for x in 0..w {
+            assert img.pixels[((h / 2 - 3) * w + x) * 4] > 240 && img.pixels[((h / 2 + 3) * w + x) * 4] < 60
+        }
+        // No red page shows at any edge.
+        for i in 0..w * h { assert img.pixels[i * 4 + 1] > 40 }
+    }
+}
+
+test "a cut-out from a straightened photo lands where it was" {
+    let px = Vec.filled<u8>(100 * 80 * 4, 0)
+    for y in 20..40u64 { for x in 55..75u64 { for c in 0..4u64 { px[(y * 100 + x) * 4 + c] = 255 } } }
+    let img = image.Image { w: 100, h: 80, pixels: px }
+    let l = retina.Layer { id: 1, kind: .Image, name: "p", x: 10.0, y: 20.0, w: 100.0, h: 60.0, rot: 0.2, tilt: 0.3, zoom: 1.2 }
+    let f = retina.fit_of(l, 100.0, 80.0)
+    match retina.cut_out(l, img) {
+        .Some(got) => {
+            let (cut, _) = got
+            let (s, c) = std.f32.sin_cos(0.5)
+            let dx = (65.0 - f.u) * f.k
+            let dy = (30.0 - f.v) * f.k
+            assert about(cut.x + cut.w * 0.5, 60.0 + dx * c - dy * s) && about(cut.y + cut.h * 0.5, 50.0 + dx * s + dy * c)
+            assert about(cut.rot, 0.5) && cut.tilt == 0.0 && about(cut.w, 20.0 * f.k)
+        }
+        .None => { assert false }
+    }
+}
+
+test "designs saved before straightening still open" {
+    let json = std.json.encode(photo())
+    let old = json.replace("\"tilt\":0.0,", "")
+    assert old.len() < json.len()
+    try { assert std.json.decode<retina.Layer>(old)? == photo() } catch { _ => { assert false } }
+}

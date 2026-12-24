@@ -95,6 +95,40 @@ priv fn halved(src: image.Image) -> image.Image {
     image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
 }
 
+/// How a photo sits in its frame.
+@derive(Copy)
+pub struct Fit {
+    /// Artboard units per photo pixel.
+    pub k: f32
+    /// The photo pixel at the frame's centre.
+    pub u: f32
+    pub v: f32
+    /// How far it can slide each way, in photo pixels.
+    pub slack_u: f32
+    pub slack_v: f32
+    /// Of the photo's tilt in the frame.
+    pub sin: f32
+    pub cos: f32
+}
+
+/// The photo covers the frame however it is tilted, and `zoom` closes in from there. `iw` and `ih`
+/// are its size in pixels.
+pub fn fit_of(l: retina.Layer, iw: f32, ih: f32) -> retina.Fit {
+    let (sin, cos) = std.f32.sin_cos(l.tilt)
+    // The frame's extent along the photo's own axes.
+    let (ew, eh) = tilted_size(l.w, l.h, sin, cos)
+    let k = std.f32.max(ew / iw, eh / ih) * std.f32.max(l.zoom, 1.0)
+    let slack_u = std.f32.max((iw - ew / k) * 0.5, 0.0)
+    let slack_v = std.f32.max((ih - eh / k) * 0.5, 0.0)
+    retina.Fit { k, u: iw * 0.5 + l.pan_x * slack_u, v: ih * 0.5 + l.pan_y * slack_v, slack_u, slack_v, sin, cos }
+}
+
+/// The upright box around a turned `w` by `h` one.
+pub fn tilted_size(w: f32, h: f32, sin: f32, cos: f32) -> (f32, f32) {
+    let (s, c) = (std.f32.abs(sin), std.f32.abs(cos))
+    (w * c + h * s, w * s + h * c)
+}
+
 /// A layer resolved for one frame: everything the pixel loop needs, worked out once.
 priv struct Ready {
     kind: retina.Kind
@@ -112,9 +146,11 @@ priv struct Ready {
     mask: Option<retina.Mask>
     pic: u64
     level: u64
-    /// Image frame to texel: `u = lx * su + tu`.
+    /// Image frame to texel: `u = lx * su + ly * uy + tu`, `v = ly * sv - lx * vx + tv`.
     su: f32
     sv: f32
+    uy: f32
+    vx: f32
     tu: f32
     tv: f32
     graded: bool
@@ -233,7 +269,7 @@ priv fn ready(l: retina.Layer, assets: retina.Assets, cam: retina.Camera, bounds
         radius: std.f32.min(l.radius * cam.scale, std.f32.min(hw, hh))
         alpha: std.f32.clamp(l.opacity, 0.0, 1.0), shadow: shadow_reach(l) * cam.scale
         fill: paint_of(l.fill, hw, hh), mask: .None
-        pic: 0, level: 0, su: 0.0, sv: 0.0, tu: 0.0, tv: 0.0
+        pic: 0, level: 0, su: 0.0, sv: 0.0, uy: 0.0, vx: 0.0, tu: 0.0, tv: 0.0
         graded: false, curve: [], sat: 1.0, vignette: 0.0
     }
     match l.kind {
@@ -245,8 +281,8 @@ priv fn ready(l: retina.Layer, assets: retina.Assets, cam: retina.Camera, bounds
             let .Some(pi) = assets.picture(l.blob) else { return .None }
             let full_w = assets.pictures[pi].levels[0].w.to_f32()
             let full_h = assets.pictures[pi].levels[0].h.to_f32()
-            // Cover the frame: the picture's shorter side fits, and `zoom` closes in from there.
-            let k = std.f32.max(l.w / full_w, l.h / full_h) * std.f32.max(l.zoom, 1.0) * cam.scale
+            let f = retina.fit_of(l, full_w, full_h)
+            let k = f.k * cam.scale
             let lvl: u64 = 0
             let shrink = k
             while shrink < 0.6 && lvl + 1 < assets.pictures[pi].levels.len() { shrink *= 2.0; lvl += 1 }
@@ -254,10 +290,12 @@ priv fn ready(l: retina.Layer, assets: retina.Assets, cam: retina.Camera, bounds
             let ih = assets.pictures[pi].levels[lvl].h.to_f32()
             r.pic = pi
             r.level = lvl
-            r.su = iw / (full_w * k)
-            r.sv = ih / (full_h * k)
-            r.tu = iw * 0.5 + l.pan_x * std.f32.max(iw * 0.5 - hw * r.su, 0.0) - 0.5
-            r.tv = ih * 0.5 + l.pan_y * std.f32.max(ih * 0.5 - hh * r.sv, 0.0) - 0.5
+            r.su = iw / (full_w * k) * f.cos
+            r.uy = iw / (full_w * k) * f.sin
+            r.sv = ih / (full_h * k) * f.cos
+            r.vx = ih / (full_h * k) * f.sin
+            r.tu = f.u * iw / full_w - 0.5
+            r.tv = f.v * ih / full_h - 0.5
             r.graded = !(l.adjust == retina.Adjust {})
             if r.graded {
                 r.curve = retina.tone_curves(l.adjust)
@@ -369,7 +407,7 @@ priv fn draw_layer(l: Ready, assets: retina.Assets, c: retina.Clip, ox: i64, oy:
             if cov <= 0.0 { continue }
             let a = cov * l.alpha
             if is_image {
-                let (r, g, b, pa) = sample(assets.pictures[l.pic].levels[l.level], assets.pictures[l.pic].opaque, lx * l.su + l.tu, ly * l.sv + l.tv)
+                let (r, g, b, pa) = sample(assets.pictures[l.pic].levels[l.level], assets.pictures[l.pic].opaque, lx * l.su + ly * l.uy + l.tu, ly * l.sv - lx * l.vx + l.tv)
                 if l.graded {
                     r = l.curve[(r + 0.5).to_u8()].to_f32()
                     g = l.curve[256 + (g + 0.5).to_u8().to_u64()].to_f32()

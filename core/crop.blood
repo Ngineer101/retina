@@ -2,7 +2,7 @@
 /// later with everything outside still there.
 namespace retina
 
-/// The photo laid out whole, in artboard units, and the box to keep.
+/// The box to keep, in artboard units from the corner of the whole photo as it lies when level.
 @derive(Copy, Eq, Show)
 pub struct CropBox {
     pub x: f32
@@ -12,41 +12,77 @@ pub struct CropBox {
     /// The whole photo's size.
     pub full_w: f32
     pub full_h: f32
+    /// How far the photo is turned about its middle under the box, clockwise, in radians.
+    pub tilt: f32 = 0.0
 }
 
 /// The smallest side a crop can have, as a share of the photo's shorter side.
 const LEAST: f32 = 0.02
 
-/// How a layer frames its photo now. `iw` and `ih` are the photo's size in pixels.
-pub fn crop_of(l: retina.Layer, iw: f32, ih: f32) -> retina.CropBox {
-    // The same fit the compositor uses: cover the frame, then zoom and pan.
-    let k = std.f32.max(l.w / iw, l.h / ih) * std.f32.max(l.zoom, 1.0)
-    let fw = iw * k
-    let fh = ih * k
-    retina.CropBox {
-        x: (fw - l.w) * 0.5 * (1.0 + l.pan_x), y: (fh - l.h) * 0.5 * (1.0 + l.pan_y)
-        w: l.w, h: l.h, full_w: fw, full_h: fh
-    }
+/// The most a photo can be straightened: an eighth of a turn.
+pub const MOST_TILT: f32 = 0.7853982
+
+/// The box's middle along the photo's own axes, from the photo's middle.
+priv fn CropBox.middle(b: retina.CropBox) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(b.tilt)
+    let dx = b.x + (b.w - b.full_w) * 0.5
+    let dy = b.y + (b.h - b.full_h) * 0.5
+    (dx * c + dy * s, dy * c - dx * s)
 }
 
-/// The layer framed by `b`, with every kept pixel exactly where it was, at whatever angle.
-pub fn crop_to(l: retina.Layer, b: retina.CropBox, iw: f32, ih: f32) -> retina.Layer {
-    let was = crop_of(l, iw, ih)
-    let n = l.clone()
-    let dx = b.x + b.w * 0.5 - was.x - was.w * 0.5
-    let dy = b.y + b.h * 0.5 - was.y - was.h * 0.5
-    let (s, c) = std.f32.sin_cos(l.rot)
-    n.x = l.x + l.w * 0.5 + dx * c - dy * s - b.w * 0.5
-    n.y = l.y + l.h * 0.5 + dx * s + dy * c - b.h * 0.5
-    n.w = b.w
-    n.h = b.h
-    n.zoom = std.f32.max(b.full_w / iw / std.f32.max(b.w / iw, b.h / ih), 1.0)
-    n.pan_x = pan(b.x, b.full_w - b.w)
-    n.pan_y = pan(b.y, b.full_h - b.h)
+/// The box with its middle at a point given the same way.
+priv fn CropBox.centred(b: retina.CropBox, mx: f32, my: f32) -> retina.CropBox {
+    let (s, c) = std.f32.sin_cos(b.tilt)
+    let n = b
+    n.x = mx * c - my * s - (b.w - b.full_w) * 0.5
+    n.y = mx * s + my * c - (b.h - b.full_h) * 0.5
     n
 }
 
-priv fn pan(at: f32, room: f32) -> f32 { if room < 0.01 { 0.0 } else { std.f32.clamp(at / room * 2.0 - 1.0, 0.0 - 1.0, 1.0) } }
+/// How far the middle can be from the photo's, along the photo's axes. Negative when the box is too big.
+priv fn CropBox.room(b: retina.CropBox) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(b.tilt)
+    let (ew, eh) = retina.tilted_size(b.w, b.h, s, c)
+    ((b.full_w - ew) * 0.5, (b.full_h - eh) * 0.5)
+}
+
+/// Whether every corner is on the photo.
+pub fn CropBox.fits(b: retina.CropBox) -> bool {
+    let (mx, my) = b.middle()
+    let (rx, ry) = b.room()
+    // A little forgiveness, for sums that should come out equal.
+    let e = (b.full_w + b.full_h) * 0.000002
+    std.f32.abs(mx) <= rx + e && std.f32.abs(my) <= ry + e
+}
+
+/// How a layer frames its photo now. `iw` and `ih` are the photo's size in pixels.
+pub fn crop_of(l: retina.Layer, iw: f32, ih: f32) -> retina.CropBox {
+    let f = retina.fit_of(l, iw, ih)
+    let b = retina.CropBox { x: 0.0, y: 0.0, w: l.w, h: l.h, full_w: iw * f.k, full_h: ih * f.k, tilt: l.tilt }
+    b.centred((f.u - iw * 0.5) * f.k, (f.v - ih * 0.5) * f.k)
+}
+
+/// The layer framed by `b`. What is in the middle of the box stays where it was on the page, and
+/// unless the photo was turned, so does everything else that is kept.
+pub fn crop_to(l: retina.Layer, b: retina.CropBox, iw: f32, ih: f32) -> retina.Layer {
+    let (ox, oy) = crop_of(l, iw, ih).middle()
+    let (mx, my) = b.middle()
+    let (s, c) = std.f32.sin_cos(l.rot + l.tilt)
+    let n = l.clone()
+    n.x = l.x + l.w * 0.5 + (mx - ox) * c - (my - oy) * s - b.w * 0.5
+    n.y = l.y + l.h * 0.5 + (mx - ox) * s + (my - oy) * c - b.h * 0.5
+    n.w = b.w
+    n.h = b.h
+    n.tilt = b.tilt
+    n.zoom = 1.0
+    n.zoom = std.f32.max(b.full_w / iw / retina.fit_of(n, iw, ih).k, 1.0)
+    let (rx, ry) = b.room()
+    n.pan_x = pan(mx, rx)
+    n.pan_y = pan(my, ry)
+    n
+}
+
+priv fn pan(at: f32, room: f32) -> f32 { if room < 0.005 { 0.0 } else { std.f32.clamp(at / room, 0.0 - 1.0, 1.0) } }
 
 /// Crops the page to `b` along with the layer at `i`, which must be upright. Everything else on the
 /// page keeps its place over the photo.
@@ -72,45 +108,79 @@ pub fn crop_page(mut d: retina.Doc, i: u64, b: retina.CropBox, iw: f32, ih: f32)
 /// Slides the box, staying on the photo.
 pub fn CropBox.moved(b: retina.CropBox, x: f32, y: f32) -> retina.CropBox {
     let n = b
-    n.x = std.f32.clamp(x, 0.0, std.f32.max(b.full_w - b.w, 0.0))
-    n.y = std.f32.clamp(y, 0.0, std.f32.max(b.full_h - b.h, 0.0))
-    n
+    n.x = x
+    n.y = y
+    let (mx, my) = n.middle()
+    let (rx, ry) = n.room()
+    let (hx, hy) = (std.f32.max(rx, 0.0), std.f32.max(ry, 0.0))
+    n.centred(std.f32.clamp(mx, 0.0 - hx, hx), std.f32.clamp(my, 0.0 - hy, hy))
 }
 
-/// Drags the side or corner `hx`, `hy` to a point on the photo, with the opposite side pinned.
-/// `ratio` is width over height, or 0 for any shape.
-pub fn CropBox.dragged(b: retina.CropBox, hx: f32, hy: f32, px: f32, py: f32, ratio: f32) -> retina.CropBox {
-    let least = std.f32.min(b.full_w, b.full_h) * LEAST
-    // The pinned point, how far the box can grow from it, and how far it is being pulled.
-    let ax = if hx > 0.0 { b.x } else if hx < 0.0 { b.x + b.w } else { b.x + b.w * 0.5 }
-    let ay = if hy > 0.0 { b.y } else if hy < 0.0 { b.y + b.h } else { b.y + b.h * 0.5 }
-    let room_w = if hx > 0.0 { b.full_w - ax } else if hx < 0.0 { ax } else { std.f32.min(ax, b.full_w - ax) * 2.0 }
-    let room_h = if hy > 0.0 { b.full_h - ay } else if hy < 0.0 { ay } else { std.f32.min(ay, b.full_h - ay) * 2.0 }
-    let w = if hx == 0.0 { b.w } else { hx * (px - ax) }
-    let h = if hy == 0.0 { b.h } else { hy * (py - ay) }
-    if ratio > 0.0 {
-        let want = if hx == 0.0 { h * ratio } else if hy == 0.0 { w } else { std.f32.max(w, h * ratio) }
-        let most = std.f32.min(room_w, room_h * ratio)
-        w = std.f32.clamp(want, std.f32.min(least * std.f32.max(ratio, 1.0), most), most)
-        h = w / ratio
-    } else {
-        w = std.f32.clamp(w, std.f32.min(least, room_w), room_w)
-        h = std.f32.clamp(h, std.f32.min(least, room_h), room_h)
-    }
+/// The same middle and shape as the box at `b`'s own tilt, on a photo turned to `tilt`. It shrinks
+/// only as far as it must to stay on the photo.
+pub fn CropBox.tilted(b: retina.CropBox, tilt: f32) -> retina.CropBox {
+    let (mx, my) = b.middle()
+    let n = b
+    n.tilt = std.f32.clamp(tilt, 0.0 - MOST_TILT, MOST_TILT)
+    let (s, c) = std.f32.sin_cos(n.tilt)
+    let (ew, eh) = retina.tilted_size(b.w, b.h, s, c)
+    let t = std.f32.min(std.f32.min((b.full_w * 0.5 - std.f32.abs(mx)) * 2.0 / ew, (b.full_h * 0.5 - std.f32.abs(my)) * 2.0 / eh), 1.0)
+    n.w = b.w * t
+    n.h = b.h * t
+    n.centred(mx, my)
+}
+
+/// The box `w` by `h` with the side or corner opposite `hx`, `hy` pinned.
+priv fn CropBox.sized(b: retina.CropBox, hx: f32, hy: f32, w: f32, h: f32) -> retina.CropBox {
     let n = b
     n.w = w
     n.h = h
-    n.x = if hx > 0.0 { ax } else if hx < 0.0 { ax - w } else { ax - w * 0.5 }
-    n.y = if hy > 0.0 { ay } else if hy < 0.0 { ay - h } else { ay - h * 0.5 }
+    n.x = b.x + (b.w - w) * 0.5 * (1.0 - hx)
+    n.y = b.y + (b.h - h) * 0.5 * (1.0 - hy)
     n
+}
+
+/// Drags the side or corner `hx`, `hy` to a point over the photo, with the opposite side pinned.
+/// `ratio` is width over height, or 0 for any shape.
+pub fn CropBox.dragged(b: retina.CropBox, hx: f32, hy: f32, px: f32, py: f32, ratio: f32) -> retina.CropBox {
+    let least = std.f32.min(b.full_w, b.full_h) * LEAST
+    let w = if hx == 0.0 { b.w } else { std.f32.max(if hx > 0.0 { px - b.x } else { b.x + b.w - px }, least) }
+    let h = if hy == 0.0 { b.h } else { std.f32.max(if hy > 0.0 { py - b.y } else { b.y + b.h - py }, least) }
+    if ratio > 0.0 {
+        let want = if hx == 0.0 { h * ratio } else if hy == 0.0 { w } else { std.f32.max(w, h * ratio) }
+        want = std.f32.max(want, least * std.f32.max(ratio, 1.0))
+        return b.sized(hx, hy, want, want / ratio).grown(hx, hy, b, 0.0, 0.0)
+    }
+    // Shrinking makes room, so it goes first; then each side grows as far as the photo reaches, and
+    // one that is stopped by an edge doesn't hold the other back.
+    let n = b.sized(hx, hy, std.f32.min(w, b.w), std.f32.min(h, b.h))
+    if w > n.w { n = n.sized(hx, hy, w, n.h).grown(hx, hy, n, 0.0, n.h) }
+    if h > n.h { n = n.sized(hx, hy, n.w, h).grown(hx, hy, n, n.w, 0.0) }
+    n
+}
+
+/// This box, or if it leaves the photo, the largest that doesn't on the way to it from `w0` by `h0`,
+/// pinned as `from` is.
+priv fn CropBox.grown(b: retina.CropBox, hx: f32, hy: f32, from: retina.CropBox, w0: f32, h0: f32) -> retina.CropBox {
+    if b.fits() { return b }
+    let (lo, hi) = (0.0f32, 1.0f32)
+    for _ in 0..24u64 {
+        let t = (lo + hi) * 0.5
+        if from.sized(hx, hy, w0 + (b.w - w0) * t, h0 + (b.h - h0) * t).fits() { lo = t } else { hi = t }
+    }
+    from.sized(hx, hy, w0 + (b.w - w0) * lo, h0 + (b.h - h0) * lo)
 }
 
 /// The box in a new shape around the same middle. One that spans the photo becomes the largest that
 /// fits; a tighter one keeps its area.
 pub fn CropBox.shaped(b: retina.CropBox, ratio: f32) -> retina.CropBox {
     if ratio <= 0.0 { return b }
-    let most = std.f32.min(b.full_w, b.full_h * ratio)
-    let spans = b.w > b.full_w * 0.995 || b.h > b.full_h * 0.995
+    let (s, c) = std.f32.sin_cos(b.tilt)
+    // The largest of a shape is as big as its extent along the photo's axes allows.
+    let (ew, eh) = retina.tilted_size(ratio, 1.0, s, c)
+    let most = std.f32.min(b.full_w / ew, b.full_h / eh) * ratio
+    let (rx, ry) = b.room()
+    let spans = rx < b.full_w * 0.0025 || ry < b.full_h * 0.0025
     let n = b
     n.w = if spans { most } else { std.f32.min(std.f32.sqrt(b.w * b.h * ratio), most) }
     n.h = n.w / ratio

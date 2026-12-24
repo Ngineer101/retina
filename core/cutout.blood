@@ -9,18 +9,26 @@ pub fn covers(img: image.Image) -> bool {
     n > 0 && solid * 100 >= n * 98
 }
 
+/// Whether the frame shows this pixel of its photo.
+priv fn shows(frame: retina.Layer, f: retina.Fit, x: u64, y: u64) -> bool {
+    let dx = x.to_f32() + 0.5 - f.u
+    let dy = y.to_f32() + 0.5 - f.v
+    std.f32.abs(dx * f.cos - dy * f.sin) * f.k <= frame.w * 0.5 && std.f32.abs(dx * f.sin + dy * f.cos) * f.k <= frame.h * 0.5
+}
+
 /// A cut-out drawn on the full canvas of `frame`'s photo becomes a layer just as big as its subject,
 /// so it can be picked up by itself. What the frame crops away stays cropped. `.None` when nothing shows.
 pub fn cut_out(frame: retina.Layer, img: image.Image) -> Option<(retina.Layer, image.Image)> {
     let iw = img.w.to_f32()
     let ih = img.h.to_f32()
     if iw < 1.0 || ih < 1.0 { return .None }
-    // The same fit the compositor uses: cover the frame, then zoom and pan.
-    let k = std.f32.max(frame.w / iw, frame.h / ih) * std.f32.max(frame.zoom, 1.0)
-    let hw = frame.w * 0.5 / k
-    let hh = frame.h * 0.5 / k
-    let mx = iw * 0.5 + frame.pan_x * std.f32.max(iw * 0.5 - hw, 0.0)
-    let my = ih * 0.5 + frame.pan_y * std.f32.max(ih * 0.5 - hh, 0.0)
+    let f = retina.fit_of(frame, iw, ih)
+    let (k, mx, my) = (f.k, f.u, f.v)
+    let (ew, eh) = retina.tilted_size(frame.w, frame.h, f.sin, f.cos)
+    let hw = ew * 0.5 / k
+    let hh = eh * 0.5 / k
+    // In a tilted photo, the corners of that box are outside the frame too.
+    let tilted = frame.tilt != 0.0
     let left = std.f32.max(std.f32.round(mx - hw), 0.0).to_u64()
     let top = std.f32.max(std.f32.round(my - hh), 0.0).to_u64()
     let right = std.num.min(std.f32.max(std.f32.round(mx + hw), 0.0).to_u64(), img.w.to_u64())
@@ -29,7 +37,7 @@ pub fn cut_out(frame: retina.Layer, img: image.Image) -> Option<(retina.Layer, i
     let (x0, y0, x1, y1) = (right, bottom, 0u64, 0u64)
     for y in top..bottom {
         for x in left..right {
-            if img.pixels[(y * wide + x) * 4 + 3] > 12 {
+            if img.pixels[(y * wide + x) * 4 + 3] > 12 && (!tilted || shows(frame, f, x, y)) {
                 x0 = std.num.min(x0, x)
                 x1 = std.num.max(x1, x + 1)
                 y0 = std.num.min(y0, y)
@@ -42,10 +50,14 @@ pub fn cut_out(frame: retina.Layer, img: image.Image) -> Option<(retina.Layer, i
     let h = y1 - y0
     let px = Vec.filled<u8>(w * h * 4, 0)
     for y in 0..h { std.buf.copy_from_slice(mut px.items, y * w * 4, img.pixels.view_of(), ((y0 + y) * wide + x0) * 4, w * 4) }
+    if tilted { for y in 0..h { for x in 0..w { if !shows(frame, f, x0 + x, y0 + y) { px[(y * w + x) * 4 + 3] = 0 } } } }
     let l = frame.clone()
+    // Lifted out of its frame, it is an ordinary layer turned as far as the photo was.
+    l.rot = frame.rot + frame.tilt
+    l.tilt = 0.0
     l.w = w.to_f32() * k
     l.h = h.to_f32() * k
-    let (s, c) = std.f32.sin_cos(frame.rot)
+    let (s, c) = std.f32.sin_cos(l.rot)
     let dx = ((x0 + x1).to_f32() * 0.5 - mx) * k
     let dy = ((y0 + y1).to_f32() * 0.5 - my) * k
     l.x = frame.x + frame.w * 0.5 + dx * c - dy * s - l.w * 0.5
@@ -77,11 +89,14 @@ pub fn padded(img: image.Image, ratio: f32) -> image.Image {
 
 /// The frame a `cw` by `ch` canvas needs so the `pw` by `ph` picture at its centre stays where `l` shows it.
 pub fn canvas_of(l: retina.Layer, pw: f32, ph: f32, cw: f32, ch: f32) -> retina.Layer {
-    let k = std.f32.max(l.w / pw, l.h / ph) * std.f32.max(l.zoom, 1.0)
-    let dx = 0.0 - l.pan_x * std.f32.max(pw * 0.5 - l.w * 0.5 / k, 0.0) * k
-    let dy = 0.0 - l.pan_y * std.f32.max(ph * 0.5 - l.h * 0.5 / k, 0.0) * k
-    let (s, c) = std.f32.sin_cos(l.rot)
+    let fit = retina.fit_of(l, pw, ph)
+    let k = fit.k
+    let dx = (pw * 0.5 - fit.u) * k
+    let dy = (ph * 0.5 - fit.v) * k
     let f = l.clone()
+    f.rot = l.rot + l.tilt
+    f.tilt = 0.0
+    let (s, c) = std.f32.sin_cos(f.rot)
     f.w = cw * k
     f.h = ch * k
     f.x = l.x + l.w * 0.5 + dx * c - dy * s - f.w * 0.5

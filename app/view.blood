@@ -2,7 +2,7 @@
 namespace retina
 
 /// Behind everything, dark and neutral so it never tints how the artwork's colors look.
-const FLOOR: u32 = 0x121315
+pub const FLOOR: u32 = 0x121315
 pub const PANEL: u32 = 0x1e2024
 pub const INK: u32 = 0xf1f2f4
 /// Words on an `INK` fill.
@@ -217,10 +217,10 @@ priv fn editor(a: retina.App, mut v: ui.View<retina.Msg>) {
         let base = v.style(ui.Style { bg: .Some(ink(FLOOR)) })
         v.rect("floor", ui.Box { style: base, w: .Fill, h: .Fill })
         // A hairline just outside the page keeps a dark page's edge visible.
-        v.col("page-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.cam.ox - 1.0, top: a.cam.oy - 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        if a.crop is .None { v.col("page-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.cam.ox - 1.0, top: a.cam.oy - 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             let s = v.style(ui.Style { bg: .Some(ink(FLOOR)), border: .Some(ink(FAINT)), border_w: 1.0, transition: .Snap })
             v.rect("page", ui.Box { style: s, w: fixed(page_w * a.cam.scale + 2.0), h: fixed(page_h * a.cam.scale + 2.0) })
-        }
+        } }
         if !a.shot.is_none() {
             let k = a.cam.scale
             v.col("art-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.cam.ox + a.shot_x * k, top: a.cam.oy + a.shot_y * k, right: 0.0, bottom: 0.0 } }) { mut v =>
@@ -303,16 +303,16 @@ priv fn marks(a: retina.App, mut c: ui.canvas.Ctx) {
     for h in 0..8u64 {
         if !retina.has_handle(l, a.cam, h) { continue }
         let (hx, hy) = retina.HANDLES[h]
-        knob_dot(a, l, mut c, hx, hy)
+        knob_dot(a.cam, l, mut c, hx, hy)
     }
     let (bx, by) = retina.handle_at(l, a.cam, 0.0, 1.0)
     let (tx, ty) = retina.handle_at(l, a.cam, 0.0, 2.0)
     c.line(ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(tx, ty), ui.canvas.StrokeStyle { width: 1.0, ink: ink(BLUE) })
-    knob_dot(a, l, mut c, 0.0, 2.0)
+    knob_dot(a.cam, l, mut c, 0.0, 2.0)
 }
 
-pub fn knob_dot(a: retina.App, l: retina.Layer, mut c: ui.canvas.Ctx, hx: f32, hy: f32) {
-    let (x, y) = retina.handle_at(l, a.cam, hx, hy)
+pub fn knob_dot(cam: retina.Camera, l: retina.Layer, mut c: ui.canvas.Ctx, hx: f32, hy: f32) {
+    let (x, y) = retina.handle_at(l, cam, hx, hy)
     c.arc(ui.canvas.Pt.new(x, y), 2.4, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 4.8, ink: ink(0xffffff) })
     c.arc(ui.canvas.Pt.new(x, y), 4.8, 0.0, 6.2831, ui.canvas.StrokeStyle { width: 1.5, ink: ink(BLUE) })
 }
@@ -449,6 +449,7 @@ pub fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f3
     let shown = match k {
         .Size => "${val.to_i64()}"
         .Angle | .Turn | .Tilt | .Light => "${std.f32.round(val * 360.0).to_i64()}°"
+        .Straighten => "${std.f32.round(val * 10.0) / 10.0}°"
         .Leading | .Zoom => "${std.f32.round(val * 100.0).to_i64()}%"
         _ => "${std.f32.round(val * 100.0).to_i64()}"
     }
@@ -461,7 +462,8 @@ pub fn scrub(mut v: ui.View<retina.Msg>, l: retina.Layer, k: retina.Knob, lo: f3
                 _ => {
                     let at = lo + (hi - lo) * e.ratio_x()
                     // A two-sided value rests easily at zero.
-                    if both && std.f32.abs(at) < (hi - lo) * 0.02 { at = 0.0 }
+                    // Straightening is a matter of small angles, so there it only just does.
+                    if both && std.f32.abs(at) < (hi - lo) * (if k is .Straighten { 0.005 } else { 0.02 }) { at = 0.0 }
                     .Some(.Scrub { knob: k, value: at, done: e.kind is .End })
                 }
             }

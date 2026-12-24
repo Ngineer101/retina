@@ -14,6 +14,8 @@ pub enum Grab {
     Reframe { x: f32, y: f32, px: f32, py: f32 }
     /// Dragging the crop box's side or corner, or with 0, 0 the whole box from a point on the photo.
     Crop { hx: f32, hy: f32, x: f32, y: f32, from: retina.CropBox }
+    /// Straightening by turning the photo about its middle, from where it and the pointer started.
+    Straighten { from: f32, tilt: f32 }
 }
 
 @derive(Copy, Eq)
@@ -25,6 +27,7 @@ pub enum Knob {
     Opacity, Radius, Shadow, Angle, Size, Leading, Tracking, Zoom
     Exposure, Contrast, Highlights, Shadows, Warmth, Tint, Saturation, Fade, Vignette
     Turn, Tilt, Depth, Round, Rough, Light
+    Straighten
 }
 
 @derive(Copy, Eq)
@@ -582,7 +585,7 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
             a.doc.layers[i].rot = std.f32.rem_euclid(r + 3.1415927, 6.2831855) - 3.1415927
         }
         // The crop tool moves its own box.
-        .Crop { .. } => {}
+        .Crop { .. } | .Straighten { .. } => {}
         .Reframe { x: fx, y: fy, px: ox, py: oy } => {
             let .Some(i) = a.current() else { return }
             if a.doc.layers[i].solid is .Some(s) {
@@ -594,7 +597,7 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
                 return
             }
             let (sx, sy) = slack(a.doc.layers[i], a.assets)
-            let (s, c) = std.f32.sin_cos(a.doc.layers[i].rot)
+            let (s, c) = std.f32.sin_cos(a.doc.layers[i].rot + a.doc.layers[i].tilt)
             let dx = (px - fx) * c + (py - fy) * s
             let dy = (py - fy) * c - (px - fx) * s
             if sx > 0.0 { a.doc.layers[i].pan_x = std.f32.clamp(ox - dx / sx, 0.0 - 1.0, 1.0) }
@@ -604,15 +607,13 @@ priv fn drag(mut a: retina.App, x: f32, y: f32, shift: bool) {
 }
 
 /// An angle brought within half a turn either way.
-priv fn around(r: f32) -> f32 { std.f32.rem_euclid(r + 3.1415927, 6.2831855) - 3.1415927 }
+pub fn around(r: f32) -> f32 { std.f32.rem_euclid(r + 3.1415927, 6.2831855) - 3.1415927 }
 
-/// How far a picture can slide in its frame each way, in artboard units.
+/// How far a picture can slide in its frame each way, along its own axes, in artboard units.
 priv fn slack(l: retina.Layer, assets: retina.Assets) -> (f32, f32) {
     let .Some(p) = assets.picture(l.blob) else { return (0.0, 0.0) }
-    let iw = assets.pictures[p].levels[0].w.to_f32()
-    let ih = assets.pictures[p].levels[0].h.to_f32()
-    let k = std.f32.max(l.w / iw, l.h / ih) * l.zoom
-    ((iw * k - l.w) * 0.5, (ih * k - l.h) * 0.5)
+    let f = retina.fit_of(l, assets.pictures[p].levels[0].w.to_f32(), assets.pictures[p].levels[0].h.to_f32())
+    (f.slack_u * f.k, f.slack_v * f.k)
 }
 
 priv fn release(mut a: retina.App, mut c: ui.Cmds<retina.Msg>) needs { std.sys.Fs, std.sys.Clock } {
@@ -691,6 +692,7 @@ pub fn knob_value(l: retina.Layer, k: retina.Knob) -> f32 {
         .Saturation => l.adjust.saturation, .Fade => l.adjust.fade, .Vignette => l.adjust.vignette
         .Turn => s.turn / 6.2831855, .Tilt => s.tilt / 6.2831855, .Light => s.light / 6.2831855
         .Depth => s.depth, .Round => s.round, .Rough => s.rough
+        .Straighten => l.tilt * 57.29578
     }
 }
 
@@ -704,6 +706,7 @@ priv fn set_knob(mut l: retina.Layer, k: retina.Knob, v: f32) {
         .Leading => { l.leading = v }
         .Tracking => { l.tracking = v }
         .Zoom => { l.zoom = v }
+        .Straighten => { l.tilt = v / 57.29578 }
         .Exposure => { l.adjust.exposure = v }
         .Contrast => { l.adjust.contrast = v }
         .Highlights => { l.adjust.highlights = v }
@@ -734,7 +737,7 @@ pub fn knob_name(k: retina.Knob) -> str {
         .Leading => "Line height", .Tracking => "Spacing", .Zoom => "Zoom", .Exposure => "Exposure"
         .Contrast => "Contrast", .Highlights => "Highlights", .Shadows => "Shadows", .Warmth => "Warmth"
         .Tint => "Tint", .Saturation => "Saturation", .Fade => "Fade", .Vignette => "Vignette"
-        .Turn => "Turn", .Tilt => "Tilt", .Depth => "Depth", .Round => "Roundness", .Rough => "Blur", .Light => "Light"
+        .Turn => "Turn", .Tilt => "Tilt", .Depth => "Depth", .Round => "Roundness", .Rough => "Blur", .Light => "Light", .Straighten => "Straighten"
     }
 }
 
